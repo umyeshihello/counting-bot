@@ -23,7 +23,7 @@ Logs: `journalctl -u counting-bot -f`. Data: `counting.db`.
 - To add packages, edit `guest/Dockerfile`, rerun `setup.sh` and restart the bot.
 
 ## Maths
-Operators: `x+y` `x-y` `-x` `x*y` `x/y` `x//y` `x%y` `x^y` (or `**`) `x!` and brackets. Constants: `pi` `e` `tau`.
+Operators: `x+y` `x-y` `-x` `x*y` `x/y` `x//y` `x%y` `x^y` (or `**`) `x!` and brackets. Constants: `pi` `e` `tau` `phi`. Powers group from the right, so `0^0` is 1 and `0^0^0` is `0^(0^0)` = 0.
 
 - Rounding: `abs` `ceil` `floor` `round` `sign` `trunc`
 - Roots, powers and logs: `sqrt` `cbrt` `hypot(x,y)` `pow(x,y)` `exp` `expm1` `ln` `log` (base 10) `log2` to `log10` `log1p`

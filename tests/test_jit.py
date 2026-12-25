@@ -6,7 +6,7 @@ from maths import MathError
 
 BINARY = ["+", "-", "*", "/", "//", "%", "^"]
 F1, F2 = sorted(maths.FUNCS), sorted(maths.FUNCS2)
-EDGE = ["0", "1", "2", "0.5", "1.5", "2.5", "3", "7", "20", "21", "22", "90", "92", "93", "100", "0.1", "0.001", "pi", "e", "tau",
+EDGE = ["0", "1", "2", "0.5", "1.5", "2.5", "3", "7", "20", "21", "22", "90", "92", "93", "100", "0.1", "0.001", "pi", "e", "tau", "phi",
         str(2**31), str(2**53), str(2**53 + 1), str(2**62), str(2**63 - 1), str(2**63), str(10**18), "1000000007", "0x10",
         "0.000000000000000001", "123456789.987654321"]
 
@@ -64,6 +64,17 @@ def test_every_operation_really_runs_natively():
         assert (jit.run(t, wait=True) is None) == (f == "lgamma"), f
     for text in [f"9{op}2" for op in BINARY] + [f"{f}(9,2)" for f in F2] + ["-9+0", "9!", "1/3+0.25"]:
         assert jit.run(maths.Parser(text).parse(), wait=True) is not None, text
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("text,want", [
+    ("0^0", 1), ("0**0", 1), ("pow(0,0)", 1), ("0.0^0", 1), ("(1-1)^(2-2)", 1), ("0^0^0", 0), ("0^(0^0)", 0), ("(0^0)^0", 1),
+    ("0^0^0^0", 1), ("phi^2-phi", 1), ("PHI*2-sqrt(5)", 1), ("tau/pi", 2), ("ln(e)", 1), ("floor(pi)", 3), ("floor(e)", 2),
+    ("floor(tau)", 6), ("floor(phi)", 1)])
+def test_constants_and_zero_powers(text, want, native):
+    assert maths.as_int(maths.evaluate(text, native, wait=True)) == want
+    if native:
+        assert jit.run(maths.Parser(text).parse(), wait=True) == want
 
 
 def test_overflow_goes_to_the_interpreter():

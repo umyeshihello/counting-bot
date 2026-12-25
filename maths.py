@@ -119,7 +119,7 @@ FUNCS |= {"abs": abs, "cbrt": cbrt, "fact": factorial, "factorial": factorial, "
 FUNCS2 = {"atan2": math.atan2, "gcd": lambda a, b: math.gcd(integer(a), integer(b)),
           "hypot": lambda a, b: sqrt(norm(norm(a * a) + norm(b * b))),
           "lcm": lambda a, b: math.lcm(integer(a), integer(b)), "max": max, "min": min, "pow": power}
-CONSTS = {"pi": math.pi, "e": math.e, "tau": math.tau}
+CONSTS = {"pi": math.pi, "e": math.e, "tau": math.tau, "phi": (1 + math.sqrt(5)) / 2}
 
 
 OPS = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv,
