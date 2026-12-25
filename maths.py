@@ -1,6 +1,12 @@
-"""Bounded exact arithmetic. A hand-written parser: nothing here evaluates code."""
-import math, re
+"""Bounded exact arithmetic. A hand-written parser: user text never becomes code directly.
+
+Text is parsed to a tree of (operation, *operands). jit.py compiles the tree to native code.
+interpret() is the reference: it runs whatever the native code declines, such as big numbers.
+"""
+import math, operator, re
 from fractions import Fraction
+
+import jit
 
 MAX_BITS = 10_000
 TOKEN = re.compile(r"\s*(0x[0-9a-f]+|0b[01]+|[0-9]+(?:\.[0-9]+)?|\.[0-9]+|[a-z][a-z0-9]*|\*\*|//|[-+*/%^!(),])", re.I | re.A)
@@ -116,6 +122,11 @@ FUNCS2 = {"atan2": math.atan2, "gcd": lambda a, b: math.gcd(integer(a), integer(
 CONSTS = {"pi": math.pi, "e": math.e, "tau": math.tau}
 
 
+OPS = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv,
+       "//": operator.floordiv, "%": operator.mod, "^": power, **FUNCS, **FUNCS2}
+ALIASES = {"**": "^", "pow": "^", "factorial": "fact"}
+
+
 class Parser:
     def __init__(self, text):
         self.toks, pos, text = [], 0, text.rstrip()
@@ -139,33 +150,38 @@ class Parser:
         if self.next() != t:
             raise MathError(f"expected {t}")
 
+    def parse(self):
+        v = self.sum()
+        if self.peek():
+            raise MathError("not an expression")
+        return v
+
     def sum(self):
         v = self.product()
         while self.peek() in ("+", "-"):
-            v = norm(v + self.product() if self.next() == "+" else v - self.product())
+            v = (self.next(), v, self.product())
         return v
 
     def product(self):
         v = self.unary()
         while self.peek() in ("*", "/", "//", "%"):
-            op, r = self.next(), self.unary()
-            v = norm(v * r if op == "*" else v / r if op == "/" else v // r if op == "//" else v % r)
+            v = (self.next(), v, self.unary())
         return v
 
     def unary(self):
         if self.peek() in ("+", "-"):
-            return self.unary() if self.next() == "+" else -self.unary()
+            return self.unary() if self.next() == "+" else ("neg", self.unary())
         v = self.postfix()
         if self.peek() in ("^", "**"):
             self.next()
-            v = norm(power(v, self.unary()))
+            v = ("^", v, self.unary())
         return v
 
     def postfix(self):
         v = self.atom()
         while self.peek() == "!":
             self.next()
-            v = norm(factorial(v))
+            v = ("fact", v)
         return v
 
     def atom(self):
@@ -175,11 +191,11 @@ class Parser:
             self.want(")")
             return v
         if t[:2] in ("0x", "0b"):
-            return norm(int(t, 0))
+            return ("num", norm(int(t, 0)))
         if t[:1].isdigit() or t[:1] == ".":
-            return norm(Fraction(t))
+            return ("num", norm(Fraction(t)))
         if t in CONSTS:
-            return CONSTS[t]
+            return ("const", CONSTS[t])
         if t in FUNCS or t in FUNCS2:
             self.want("(")
             args = [self.sum()]
@@ -187,21 +203,30 @@ class Parser:
                 self.want(",")
                 args.append(self.sum())
             self.want(")")
-            return norm((FUNCS.get(t) or FUNCS2[t])(*args))
+            return (ALIASES.get(t, t), *args)
         raise MathError("not an expression")
 
 
-def evaluate(text):
-    """Return a Fraction or float; raise MathError for anything invalid."""
+def interpret(node):
+    op, *args = node
+    if op in ("num", "const"):
+        return args[0]
+    args = [interpret(a) for a in args]
+    return -args[0] if op == "neg" else norm(OPS[op](*args))
+
+
+def evaluate(text, native=True, wait=False):
+    """Return a Fraction or float; raise MathError for anything invalid.
+
+    native and wait choose the engine, for tests. They never change the answer.
+    """
     if len(text) > 200:
         raise MathError("expression is too long")
     text = text.replace("×", "*").replace("÷", "/").replace("−", "-")
     try:
-        p = Parser(text)
-        v = p.sum()
-        if p.peek():
-            raise MathError("not an expression")
-        return norm(v)
+        tree = Parser(text).parse()
+        v = jit.run(tree, wait) if native and tree[0] not in ("num", "const") else None
+        return norm(interpret(tree) if v is None else v)
     except (ArithmeticError, ValueError, RecursionError, TypeError) as e:
         raise MathError(str(e)[:100] or "cannot evaluate") from e
 

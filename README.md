@@ -16,7 +16,7 @@ Logs: `journalctl -u counting-bot -f`. Data: `counting.db`.
 ## How code runs
 - At startup the bot boots one clean VM per slot and snapshots it. Each program gets a fresh restore, which is killed afterwards.
 - There is no non-VM fallback. If a VM fails, the message isn't counted and nothing resets.
-- `calc` and maths messages use a small bounded parser in `maths.py`. They never execute code, so they don't need a VM.
+- `calc` and maths messages use a small bounded parser in `maths.py`. User text is never executed as code: the JIT only sees parsed arithmetic. So they don't need a VM.
 - Two VMs run at once (`SLOTS` in `sandbox.py`, and the count passed to `network.sh`). Others queue. One program per user at a time.
 - Results settle in message order, so a slow program can't be overtaken by a later message.
 - VMs can reach the public internet but not the host, LAN, tailnet or each other. Mail ports are blocked, new connections are rate limited, and upload is capped at 20 Mbit/s.
@@ -33,8 +33,17 @@ Operators: `x+y` `x-y` `-x` `x*y` `x/y` `x//y` `x%y` `x^y` (or `**`) `x!` and br
 
 `round` takes halves away from zero, and `%` takes the sign of the divisor.
 
+### JIT
+`jit.py` compiles expressions to native code with LLVM at `-O3` for the host CPU. Literals are parameters, so
+`3+4` and `8+9` share one compiled function. New shapes compile on a background thread while the interpreter in
+`maths.py` answers. Native arithmetic is exact and overflow-checked, and falls back to the interpreter whenever
+it could give a different answer. `lgamma`, non-integer `gamma` and numbers over 64 bits are always interpreted.
+At most 500 shapes are compiled per run of the bot, because llvmlite leaks a little memory each time.
+
+See the machine code with `.venv/bin/python jit.py '2^3-1'`.
+
 ## Tests
 Stop the bot first, since the VM tests need its slots.
 
-    .venv/bin/python -m pytest tests/test_bot.py
+    .venv/bin/python -m pytest tests/test_bot.py tests/test_jit.py
     sg kvm -c ".venv/bin/python -m pytest tests/test_vm.py"
