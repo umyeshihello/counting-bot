@@ -34,13 +34,19 @@ Operators: `x+y` `x-y` `-x` `x*y` `x/y` `x//y` `x%y` `x^y` (or `**`) `x!` and br
 `round` takes halves away from zero, and `%` takes the sign of the divisor.
 
 ### JIT
-`jit.py` compiles expressions to native code with LLVM at `-O3` for the host CPU. Literals are parameters, so
-`3+4` and `8+9` share one compiled function. New shapes compile on a background thread while the interpreter in
-`maths.py` answers. Native arithmetic is exact and overflow-checked, and falls back to the interpreter whenever
-it could give a different answer. `lgamma`, non-integer `gamma` and numbers over 64 bits are always interpreted.
-At most 500 shapes are compiled per run of the bot, because llvmlite leaks a little memory each time.
+`jit.py` is a small tracing JIT for x86-64 Linux with no dependencies. The first run of an expression is interpreted by
+`maths.py`, noting which results are whole numbers, fractions or doubles. Then it is compiled for exactly those kinds:
 
-See the machine code with `.venv/bin/python jit.py '2^3-1'`.
+1. **IR and optimizer:** straight-line SSA with constant folding, value numbering, algebraic simplification, dead code
+   removal, and range analysis that drops overflow checks and guards that can't fail.
+2. **Registers:** linear scan, with spilling and call-saved registers.
+3. **Machine code:** its own x86-64 encoder. Pages are never writable and executable at once.
+
+Literals are parameters, so `3+4` and `8+9` share code. Guards check every assumption, and if one fails the interpreter
+answers, so native code never changes a result. `lgamma`, non-integer `gamma`, `//` and `%` on irrational numbers,
+`min`/`max` of a rational and an irrational number, and anything over 64 bits are always interpreted.
+
+See the optimized IR and machine code with `.venv/bin/python jit.py '2^3-1'`.
 
 ## Tests
 Stop the bot first, since the VM tests need its slots.

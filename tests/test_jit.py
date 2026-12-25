@@ -1,5 +1,5 @@
 """Native code must agree exactly with the interpreter."""
-import random, time
+import random
 
 import jit, maths, pytest
 from maths import MathError
@@ -11,17 +11,31 @@ EDGE = ["0", "1", "2", "0.5", "1.5", "2.5", "3", "7", "20", "21", "22", "90", "9
         "0.000000000000000001", "123456789.987654321"]
 
 
+@pytest.fixture(autouse=True)
+def no_compiler_errors(monkeypatch):
+    """A crash in the compiler falls back silently in production. Here it is a failure."""
+    jit.cache.clear()
+    monkeypatch.setattr(jit.log, "exception", lambda *a: pytest.fail(str(a)))
+
+
 def outcome(text, native):
     try:
-        v = maths.evaluate(text, native, wait=True)
+        v = maths.evaluate(text, native)
         return type(v), v
     except MathError:
         return "error"
 
 
 def same(text):
-    a, b = outcome(text, True), outcome(text, False)
-    assert a == b, text
+    want = outcome(text, False)
+    assert outcome(text, True) == want, text  # maybe interpreted, then compiled
+    assert outcome(text, True) == want, text  # native unless unsupported
+
+
+def native(text):
+    """The result of machine code alone, or None."""
+    maths.evaluate(text)
+    return jit.run(maths.Parser(text).parse())[0]
 
 
 def tree(rng, depth):
@@ -60,79 +74,91 @@ def test_random_expressions(depth, count):
 def test_every_operation_really_runs_natively():
     args = {"acosh": "2", "fib": "9", "fact": "5", "factorial": "5", "gamma": "5"}
     for f in F1:
-        t = maths.Parser(f"{f}({args.get(f, '0.5')})").parse()
-        assert (jit.run(t, wait=True) is None) == (f == "lgamma"), f
-    for text in [f"9{op}2" for op in BINARY] + [f"{f}(9,2)" for f in F2] + ["-9+0", "9!", "1/3+0.25"]:
-        assert jit.run(maths.Parser(text).parse(), wait=True) is not None, text
+        assert (native(f"{f}({args.get(f, '0.5')})") is None) == (f == "lgamma"), f
+    for text in [f"9{op}2" for op in BINARY] + [f"{f}(9,2)" for f in F2] + ["-9+0", "9!", "1/3+0.25", "exp(40)", "sqrt(0.25)",
+                 "cbrt(0.125)", "2^-3", "(-7)%3", "7//(-2)", "round(-2.5)", "round(pi*2)", "sign(-pi*2)", "min(pi*2,e*2)"]:
+        assert native(text) is not None, text
 
 
-@pytest.mark.parametrize("native", [True, False])
 @pytest.mark.parametrize("text,want", [
     ("0^0", 1), ("0**0", 1), ("pow(0,0)", 1), ("0.0^0", 1), ("(1-1)^(2-2)", 1), ("0^0^0", 0), ("0^(0^0)", 0), ("(0^0)^0", 1),
     ("0^0^0^0", 1), ("phi^2-phi", 1), ("PHI*2-sqrt(5)", 1), ("tau/pi", 2), ("ln(e)", 1), ("floor(pi)", 3), ("floor(e)", 2),
     ("floor(tau)", 6), ("floor(phi)", 1)])
-def test_constants_and_zero_powers(text, want, native):
-    assert maths.as_int(maths.evaluate(text, native, wait=True)) == want
-    if native:
-        assert jit.run(maths.Parser(text).parse(), wait=True) == want
+def test_constants_and_zero_powers(text, want):
+    assert maths.as_int(maths.evaluate(text, False)) == maths.as_int(maths.evaluate(text)) == native(text) == want
+
+
+def test_traces_are_reused_with_other_numbers():
+    """Code compiled for one set of values must still be right, or bail, for every other set."""
+    rng = random.Random(9)
+    signed = EDGE[:10] + EDGE[16:]
+    for form in [f"{{}}{op}{{}}" for op in BINARY] + [f"{f}({{}},{{}})" for f in F2] + [
+            "{}*{}-1", "sqrt({}/{})", "cbrt({}/{})", "round({}/{})", "floor(-{}/{})", "ceil({}-{})", "trunc({}-{})", "sign({}-{})",
+            "abs({}-{})", "({}-{})%(3-7)", "2^({}-{})", "({}-{})^3", "({}-{})//(0-2)", "min({}/7,{}/9)", "ln({}/{})", "gcd({}-9,{}-4)"]:
+        for _ in range(120):
+            pick = lambda: rng.choice([rng.choice(signed), str(rng.randint(0, 40)), str(rng.randint(0, 2**63 - 1)),
+                                       f"{rng.randint(0, 9)}.{rng.randint(1, 99)}"])
+            same(form.format(pick(), pick()))
+
+
+def test_register_pressure_and_calls():
+    for n in (5, 9, 14, 20):
+        same("+".join(f"sin({i})*(" for i in range(1, n)) + "1" + ")" * (n - 1))
+        same("(" * (n - 1) + "1" + "".join(f"+cos({i}))" for i in range(1, n)))
+        same("+(".join(f"{i}*{i + 1}" for i in range(1, n)) + ")" * (n - 2))
+        same("+(".join(f"{i}/7" for i in range(1, n)) + ")" * (n - 2))
+        same("*(".join(f"({i}.5+pi)" for i in range(1, n)) + ")" * (n - 2))
+        same("-(".join(f"({i}+3)*atan2({i},2)" for i in range(1, min(n, 11))) + ")" * (min(n, 11) - 2))
 
 
 def test_overflow_goes_to_the_interpreter():
-    t = maths.Parser("9223372036854775807+1").parse()
-    assert jit.run(t, wait=True) is None and maths.evaluate("9223372036854775807+1") == 2**63
+    assert native("9223372036854775806+1") == 2**63 - 1
+    assert jit.run(maths.Parser("9223372036854775807+1").parse())[0] is None
+    assert maths.evaluate("9223372036854775807+1") == 2**63
 
 
-@pytest.fixture
-def builds(monkeypatch):
-    """Empty cache, plus a list of the shapes that get compiled."""
-    jit.worker.submit(int).result()
-    jit.cache.clear()
-    monkeypatch.setattr(jit, "compiles", 0)
-    seen, build = [], jit.build
-    monkeypatch.setattr(jit, "build", lambda key: seen.append(key) or build(key))
-    return seen
-
-
-def test_same_shape_is_compiled_once_in_the_background(builds):
-    slow = "/".join([".5"] * 20)  # about a second of LLVM time
-    t = time.perf_counter()
-    first = maths.evaluate(slow)
-    assert time.perf_counter() - t < 0.1
-    jit.worker.submit(int).result()
-    assert maths.evaluate(slow) == first == jit.run(maths.Parser(slow).parse())
+def test_same_shape_is_compiled_once(monkeypatch):
+    built, real = [], jit.Trace
+    monkeypatch.setattr(jit, "Trace", lambda *a: built.append(a) or real(*a))
     for i in range(1, 50):
         assert maths.evaluate(f"{i}*3+{i}") == i * 4
-    jit.worker.submit(int).result()
-    assert jit.run(maths.Parser("5*3+5").parse()) == 20
-    assert len(builds) == 2 and not jit.pending
+    assert len(built) == 1
+    maths.evaluate("123")
+    assert len(built) == 1
 
 
-def test_cache_and_queue_are_bounded(builds, monkeypatch):
-    monkeypatch.setattr(jit, "MAX_CACHED", 3)
+def test_cache_is_bounded(monkeypatch):
+    monkeypatch.setattr(jit, "MAX_SHAPES", 3)
     for n in range(2, 12):
-        maths.evaluate("+".join("1" * n))
-        assert len(jit.pending) <= jit.MAX_PENDING
-    for n in range(2, 12):
-        assert maths.evaluate("+".join("1" * n), wait=True) == n
-    jit.worker.submit(int).result()
+        assert maths.evaluate("+".join("1" * n)) == n
     assert len(jit.cache) == 3
-
-
-def test_total_compiles_are_capped(builds, monkeypatch):
-    monkeypatch.setattr(jit, "compiles", jit.MAX_COMPILES - 1)
-    for text, want in (("1+2", 3), ("1+2+3", 6), ("1+2+3+4", 10)):
-        assert maths.evaluate(text) == want
-        jit.worker.submit(int).result()
-    assert len(builds) == 1 and maths.evaluate("1+2") == 3
+    for a in ("4", "5", ".5", "1.5", "2", ".25"):
+        for b in ("4", "2.5", "0", "9999", ".5"):
+            maths.evaluate(f"sqrt({a}+0)^sqrt({b}+0)")
+    assert all(len(t) <= jit.MAX_TRACES for t in jit.cache.values())
 
 
 def test_compiler_failure_falls_back(monkeypatch):
-    jit.cache.clear()
-    monkeypatch.setattr(jit, "build", lambda key: 1 / 0)
-    assert maths.evaluate("3+4", wait=True) == maths.evaluate("3+4") == 7
-    jit.cache.clear()
+    monkeypatch.setattr(jit.log, "exception", lambda *a: None)
+    monkeypatch.setattr(jit, "Trace", lambda *a: 1 / 0)
+    assert maths.evaluate("3+4") == maths.evaluate("3+4") == 7
 
 
-def test_plain_numbers_skip_the_compiler(builds):
-    maths.evaluate("123")
-    assert not builds and not jit.pending
+def test_optimizer():
+    def ir(text):
+        native(text)
+        (trace,) = jit.cache[jit.shape(maths.Parser(text).parse(), [])].values()
+        return [v.op for v in trace.ir], trace
+    assert ir("floor(pi)+fact(3-3)*0")[0].count("call") == 0
+    assert ir("sin(tau/e)^phi")[0] == ["ret"]  # only constants: folded completely
+    assert ir("(1+2)*1")[0].count("add") == 1
+    assert ir("hypot(sin(3),sin(3))")[0].count("call") == 2  # parameters may differ
+    assert ir("hypot(sin(3),1)")[0].count("call") == 1
+    assert ir("abs(abs(5))")[0] == ["ret"]  # literals are known to be positive
+    ops, trace = ir("fib(5)-fib(6)")
+    assert not any(v.check for v in trace.ir)  # table values cannot overflow here
+
+
+def test_code_pages_are_never_writable():
+    native("3+4")
+    assert not [line for line in open("/proc/self/maps") if "rwx" in line]

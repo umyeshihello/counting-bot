@@ -1,4 +1,3 @@
 discord.py==2.*
-llvmlite>=0.50
 pytest
 pytest-asyncio

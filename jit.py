@@ -1,464 +1,1076 @@
-"""Compile expression trees to optimized native code with LLVM.
+"""A small tracing JIT for expression trees: SSA IR, optimizer, register allocator, x86-64 encoder.
 
-A value is a triple (n, d, f): the exact fraction n/d, or the double f when d is 0. Exact values
-are 64-bit and every operation is overflow-checked. Whenever native code could differ from
-maths.interpret() (overflow, domain error, unsupported case) it "bails": run() returns None and
-the interpreter decides. Literals are parameters, so 3+4 and 8+9 share one compiled function.
+The interpreter evaluates a new shape first and records the kind of every result: whole number,
+fraction or double. Compiler then emits straight-line code for exactly those kinds. Guards check
+every assumption (kinds, overflow, domains). If one fails the code gives up ("bails") and the
+interpreter answers, so native code never changes a result. Literals are parameters, so 3+4 and
+8+9 share code.
 
-Compiling takes 25 ms to 1.5 s, so it happens on a background thread. Until a shape is ready the
-interpreter answers, and the bot never waits for LLVM.
+Exact values are 64-bit fractions n/d in lowest terms with d > 0.
 """
-import ctypes, logging, math, sys, threading
+import ctypes, logging, math, mmap, operator, platform, struct, subprocess, sys, tempfile
 from collections import OrderedDict, namedtuple
-from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 
-import llvmlite.binding as llvm
-from llvmlite import ir
+log = logging.getLogger("counting.jit")
+MAX_SHAPES = 256
+MAX_TRACES = 4  # different kind combinations per shape
+SUPPORTED = platform.machine() == "x86_64" and sys.platform == "linux"
 
-MAX_NODES = 40  # bounds compile time; larger trees are interpreted
-MAX_CACHED = 64  # about 1 MB each
-MAX_PENDING = 4
-MAX_COMPILES = 500  # per process: llvmlite's pass builder leaks up to 0.2 MB each time
-INT_MAX = 2**63 - 1
-EXACT_DOUBLE = 2**53
+MIN, MAX = -2**63, 2**63 - 1
+EXACT = 2**53  # whole numbers up to here are exact as doubles
 
-I1, I32, I64, F64 = ir.IntType(1), ir.IntType(32), ir.IntType(64), ir.DoubleType()
-llvm.initialize_native_target()
-llvm.initialize_native_asmprinter()
-TARGET = llvm.Target.from_default_triple()
-
-# The libm that Python's math module uses. The private names stop LLVM from recognising the
-# functions and replacing them with variants that round differently.
-LIBM = ctypes.CDLL("libm.so.6")
-UNARY = ("acos acosh asin asinh atan atanh cbrt cos cosh exp expm1 log log1p log2 sin sinh tan tanh").split()
-for _name in (*UNARY, "pow", "atan2"):
-    llvm.add_symbol(f"cb_{_name}", ctypes.cast(getattr(LIBM, _name), ctypes.c_void_p).value)
-
-# exact: True or False when known at compile time, None when only known at run time
-Value = namedtuple("Value", "n d f exact")
+# The libm behind Python's math module, called directly so that results are bit-identical.
+LIBM_NAMES = ("acos acosh asin asinh atan atanh cbrt cos cosh exp expm1 log log1p log2 sin sinh tan tanh").split()
+LIBM = {}
+if SUPPORTED:
+    _libm = ctypes.CDLL("libm.so.6")
+    for _name, _n in [(x, 1) for x in LIBM_NAMES] + [("pow", 2), ("atan2", 2)]:
+        _fn = getattr(_libm, _name)
+        _fn.restype, _fn.argtypes = ctypes.c_double, [ctypes.c_double] * _n
+        LIBM[_name] = (_fn, ctypes.cast(_fn, ctypes.c_void_p).value)
 
 
-def i64(n):
-    return ir.Constant(I64, n)
+def _table(values):
+    data = (ctypes.c_int64 * len(values))(*values)
+    return values, data, ctypes.addressof(data)
 
 
-def f64(x):
-    return ir.Constant(F64, x)
+_fibs = [0, 1]
+while _fibs[-1] + _fibs[-2] <= MAX:
+    _fibs.append(_fibs[-1] + _fibs[-2])
+FACTORIALS, FIBS = _table([math.factorial(n) for n in range(21)]), _table(_fibs)
 
 
-def is_one(v):
-    return isinstance(v, ir.Constant) and v.constant == 1
+class Unsupported(Exception):
+    """This trace is left to the interpreter."""
 
 
-def machine():
-    return TARGET.create_target_machine(cpu=llvm.get_host_cpu_name(), features=llvm.get_host_cpu_features().flatten(),
-                                        opt=3, jit=True)
+def kind(v):
+    """i: whole, q: fraction, f: double, F: double too big to be a near-integer, B: over 64 bits."""
+    if isinstance(v, float):
+        return "f" if abs(v) < 1e15 else "F"
+    if not (MIN < v.numerator <= MAX and v.denominator <= MAX):
+        return "B"
+    return "i" if v.denominator == 1 else "q"
+
+
+# ---------------------------------------------------------------- IR and optimizer
+
+class Ins:
+    """One SSA value or guard. lo..hi bounds a whole-number value."""
+    __slots__ = ("op", "args", "imm", "type", "lo", "hi", "check", "last", "loc", "live")
+
+    def __init__(self, op, args, imm, type, lo, hi, check):
+        self.op, self.args, self.imm, self.type, self.lo, self.hi, self.check = op, args, imm, type, lo, hi, check
+        self.last, self.loc, self.live = -1, None, False
+
+
+CMP = {"eq": operator.eq, "ne": operator.ne, "lt": operator.lt, "ge": operator.ge, "gt": operator.gt, "le": operator.le}
+
+
+class Graph:
+    """Builds straight-line SSA and optimizes on the way in: constant folding, value numbering,
+    algebraic identities, and range analysis that drops overflow checks and guards."""
+
+    def __init__(self):
+        self.code, self.seen = [], {}
+
+    def ins(self, op, *args, imm=None, type="i", lo=MIN, hi=MAX, check=False):
+        key = (op, *map(id, args), imm)
+        v = self.seen.get(key)
+        if v is None:
+            v = self.seen[key] = Ins(op, args, imm, type, max(lo, MIN), min(hi, MAX), check)
+            if op not in ("int", "float", "param"):
+                self.code.append(v)
+        return v
+
+    # whole numbers
+
+    def int(self, n):
+        if not MIN <= n <= MAX:
+            raise Unsupported("constant overflow")
+        return self.ins("int", imm=n, lo=n, hi=n)
+
+    def param(self, i, lo):
+        return self.ins("param", imm=i, lo=lo)
+
+    def arith(self, op, a, b, lo, hi):
+        if lo == hi:
+            return self.int(lo)
+        if hi < MIN or lo > MAX:
+            raise Unsupported("always overflows")
+        return self.ins(op, a, b, lo=lo, hi=hi, check=lo < MIN or hi > MAX)
+
+    def add(self, a, b):
+        if a.op == "int" or (b.op != "int" and id(a) > id(b)):
+            a, b = b, a
+        return a if b.imm == 0 and b.op == "int" else self.arith("add", a, b, a.lo + b.lo, a.hi + b.hi)
+
+    def sub(self, a, b):
+        if a is b:
+            return self.int(0)
+        return a if b.op == "int" and b.imm == 0 else self.arith("sub", a, b, a.lo - b.hi, a.hi - b.lo)
+
+    def mul(self, a, b):
+        if a.op == "int" or (b.op != "int" and id(a) > id(b)):
+            a, b = b, a
+        if b.op == "int" and b.imm in (0, 1, 2):
+            return (b, a, None)[b.imm] or self.add(a, a)
+        ends = [x * y for x in (a.lo, a.hi) for y in (b.lo, b.hi)]
+        lo = 0 if a is b and a.lo < 0 else min(ends)
+        return self.arith("mul", a, b, lo, max(ends))
+
+    def neg(self, a):
+        return a.args[0] if a.op == "neg" else self.int(-a.lo) if a.lo == a.hi else \
+            self.ins("neg", a, lo=-a.hi, hi=-a.lo, check=a.lo == MIN)
+
+    def abs(self, a):
+        if a.lo >= 0:
+            return a
+        return self.neg(a) if a.hi <= 0 else self.ins("abs", a, lo=0, hi=max(-a.lo, a.hi), check=a.lo == MIN)
+
+    def sign_bits(self, a):
+        """-1 if a < 0 else 0"""
+        return self.int(0) if a.lo >= 0 else self.int(-1) if a.hi < 0 else self.ins("sar63", a, lo=-1, hi=0)
+
+    def bit_and(self, a, b):
+        if any(x.op == "int" and x.imm == 0 for x in (a, b)):
+            return self.int(0)
+        return self.ins("and", a, b, lo=0 if max(a.lo, b.lo) >= 0 else MIN)
+
+    def bit_or(self, a, b):
+        return self.ins("or", a, b)
+
+    def divrem(self, p, q):
+        """Truncating division. The caller excludes q == 0 and MIN / -1."""
+        if q.op == "int" and q.imm == 1:
+            return p, self.int(0)
+        if p.lo == p.hi and q.lo == q.hi:
+            t = abs(p.lo) // abs(q.lo) * (1 if (p.lo < 0) == (q.lo < 0) else -1)
+            return self.int(t), self.int(p.lo - t * q.lo)
+        big, m = max(-p.lo, p.hi), max(-q.lo, q.hi) - 1
+        if p.lo >= 0 and q.lo > 0:
+            d = self.ins("divrem", p, q, lo=p.lo // q.hi, hi=p.hi // q.lo)
+            return d, self.ins("rem", d, lo=0, hi=min(p.hi, m))
+        d = self.ins("divrem", p, q, lo=-big, hi=big)
+        return d, self.ins("rem", d, lo=0 if p.lo >= 0 else -m, hi=m)
+
+    def gcd(self, a, b):
+        """For a, b >= 0"""
+        if a.lo == a.hi and b.lo == b.hi:
+            return self.int(math.gcd(a.lo, b.lo))
+        if any(x.op == "int" and x.imm == 1 for x in (a, b)):
+            return self.int(1)
+        both = a.lo > 0 and b.lo > 0
+        return self.ins("gcd", a, b, lo=int(a.lo > 0 or b.lo > 0), hi=(min if both else max)(a.hi, b.hi))
+
+    def ipow(self, a, e):
+        if a.op == "int" and a.imm == 1:
+            return a
+        return self.ins("ipow", a, e, lo=MIN if a.lo < 0 else int(a.lo > 0))
+
+    def table(self, table, i):
+        values, _data, address = table
+        self.guard("ge", i, self.int(0))
+        self.guard("lt", i, self.int(len(values)))
+        return self.int(values[i.lo]) if i.lo == i.hi else self.ins("table", i, imm=address, lo=values[0], hi=values[-1])
+
+    def known(self, cc, a, b):
+        """The comparison's result if ranges decide it, else None."""
+        if a is b:
+            return cc in ("eq", "ge", "le")
+        if a.lo == a.hi and b.lo == b.hi:
+            return CMP[cc](a.lo, b.lo)
+        if a.hi < b.lo:
+            return cc in ("ne", "lt", "le")
+        if a.lo > b.hi:
+            return cc in ("ne", "gt", "ge")
+        if a.lo >= b.hi and cc in ("ge", "lt"):
+            return cc == "ge"
+        if a.hi <= b.lo and cc in ("le", "gt"):
+            return cc == "le"
+
+    def guard(self, cc, a, b):
+        """Bail unless a cc b. Later code may rely on it, so ranges get tighter."""
+        k = self.known(cc, a, b)
+        if k is False:
+            raise Unsupported("guard always fails")
+        if k:
+            return
+        self.ins("guard", a, b, imm=cc, type=None)
+        if cc == "ne" and b.lo == b.hi:
+            a.lo += a.lo == b.lo
+            a.hi -= a.hi == b.lo
+        elif cc == "ge":
+            a.lo = max(a.lo, b.lo)
+        elif cc == "lt":
+            a.hi = min(a.hi, b.hi - 1)
+
+    def select(self, cc, a, b, x, y):
+        """x if a cc b else y"""
+        k = self.known(cc, a, b)
+        if k is not None or x is y:
+            return y if k is False else x
+        return self.ins("select", a, b, x, y, imm=cc, lo=min(x.lo, y.lo), hi=max(x.hi, y.hi))
+
+    # doubles
+
+    def float(self, x):
+        if x != x or abs(x) == math.inf:
+            raise Unsupported("constant is not finite")
+        v = self.ins("float", imm=struct.pack("<d", x), type="f")
+        return v
+
+    @staticmethod
+    def constant(v):
+        return struct.unpack("<d", v.imm)[0] if v.op == "float" else None
+
+    def fbin(self, op, a, b):
+        x, y = self.constant(a), self.constant(b)
+        if x is not None and y is not None:
+            if op == "fdiv" and y == 0:
+                raise Unsupported("division by zero")
+            return self.float({"fadd": operator.add, "fsub": operator.sub, "fmul": operator.mul,
+                               "fdiv": operator.truediv, "fmin": min, "fmax": max}[op](x, y))
+        if y == 1 and op in ("fmul", "fdiv"):
+            return a
+        if op == "fdiv" and y and math.frexp(y)[0] in (.5, -.5) and 1e-300 < abs(y) < 1e300:
+            op, b = "fmul", self.float(1 / y)  # exact for powers of two
+        if op in ("fadd", "fmul") and id(a) > id(b):
+            a, b = b, a
+        return self.ins(op, a, b, type="f")
+
+    def fun(self, op, a, imm=None):
+        x = self.constant(a)
+        if x is not None:
+            if op == "fsqrt" and x < 0:
+                raise Unsupported("domain")
+            return self.float({"fabs": abs, "fneg": operator.neg, "fsqrt": math.sqrt}[op](x) if op != "fround" else
+                              float((round, math.floor, math.ceil, math.trunc)[imm](x)))
+        if op == "fabs" and a.op in ("fabs", "fneg"):
+            return self.fun("fabs", a.args[0]) if a.op == "fneg" else a
+        return self.ins(op, a, imm=imm, type="f")
+
+    def call(self, name, *args):
+        xs = [self.constant(a) for a in args]
+        if None not in xs:
+            return self.float(LIBM[name][0](*xs))
+        return self.ins("call", *args, imm=name, type="f")
+
+    def to_float(self, a):
+        """For |a| <= EXACT"""
+        return self.float(float(a.lo)) if a.lo == a.hi else self.ins("i2f", a, type="f")
+
+    def to_int(self, a, bound):
+        """For whole doubles within the bound"""
+        x = self.constant(a)
+        return self.int(int(x)) if x is not None else self.ins("f2i", a, lo=-bound, hi=bound)
+
+    def small(self, a):
+        """Bail unless a converts to a double exactly."""
+        if a.lo < -EXACT or a.hi > EXACT:
+            self.ins("small", a, type=None)
+            a.lo, a.hi = max(a.lo, -EXACT), min(a.hi, EXACT)
+
+    def fguard(self, cc, a, b):
+        """Bail unless a < b (lt) or a >= b (ge). NaN always bails."""
+        x, y = self.constant(a), self.constant(b)
+        if x is not None and y is not None:
+            if not CMP[cc](x, y):
+                raise Unsupported("guard always fails")
+            return
+        self.ins("fguard", a, b, imm=cc, type=None)
+
+    def finish(self, *results):
+        """Drop everything that no guard or result needs."""
+        end = Ins("ret", results, None, None, 0, 0, False)
+        self.code.append(end)
+        for v in reversed(self.code):
+            if v.type is None:
+                v.live = True
+            if v.live:
+                for a in v.args:
+                    a.live = True
+        self.code = [v for v in self.code if v.live]
+        return self.code
+
+
+# ---------------------------------------------------------------- expression tree -> IR
+
+Exact = namedtuple("Exact", "n d")
 
 
 class Compiler:
-    def __init__(self, tree):
-        self.m = ir.Module("expr")
-        self.m.triple = llvm.get_process_triple()
-        self.gcd_fn, self.pow_fn = self.make_gcd(), self.make_ipow()
-        p64 = I64.as_pointer()
-        fn = ir.Function(self.m, ir.FunctionType(I32, [p64, p64, F64.as_pointer()]), "expr")
-        self.args, out, fout = fn.args
-        self.used = 0
-        self.b = ir.IRBuilder(fn.append_basic_block("entry"))
-        self.bail = fn.append_basic_block("bail")
-        ir.IRBuilder(self.bail).ret(ir.Constant(I32, 0))
-        v = self.node(tree)
-        self.b.store(v.n, out)
-        self.b.store(v.d, self.b.gep(out, [i64(1)]))
-        self.b.store(v.f, fout)
-        self.b.ret(ir.Constant(I32, 1))
-
-    # ---- helper functions in the generated module ----
-
-    def make_gcd(self):
-        fn = ir.Function(self.m, ir.FunctionType(I64, [I64, I64]), "gcd")
-        fn.linkage = "internal"
-        entry, loop, body, done = (fn.append_basic_block(x) for x in ("entry", "loop", "body", "done"))
-        ir.IRBuilder(entry).branch(loop)
-        b = ir.IRBuilder(loop)
-        x, y = b.phi(I64), b.phi(I64)
-        b.cbranch(b.icmp_unsigned("==", y, i64(0)), done, body)
-        b = ir.IRBuilder(body)
-        r = b.urem(x, y)
-        b.branch(loop)
-        for phi, first, then in ((x, fn.args[0], y), (y, fn.args[1], r)):
-            phi.add_incoming(first, entry)
-            phi.add_incoming(then, body)
-        ir.IRBuilder(done).ret(x)
-        return fn
-
-    def make_ipow(self):
-        """{result, ok} for base ** e with e >= 0, by repeated squaring."""
-        ret = ir.LiteralStructType([I64, I1])
-        fn = ir.Function(self.m, ir.FunctionType(ret, [I64, I64]), "ipow")
-        fn.linkage = "internal"
-        entry, loop, body, square, back, done, fail = (
-            fn.append_basic_block(x) for x in ("entry", "loop", "body", "square", "back", "done", "fail"))
-        ir.IRBuilder(entry).branch(loop)
-        b = ir.IRBuilder(loop)
-        acc, base, e = b.phi(I64), b.phi(I64), b.phi(I64)
-        b.cbranch(b.icmp_unsigned("==", e, i64(0)), done, body)
-        b = ir.IRBuilder(body)
-        odd = b.trunc(e, I1)
-        mul = b.smul_with_overflow(acc, b.select(odd, base, i64(1)))
-        acc2, rest = b.extract_value(mul, 0), b.lshr(e, i64(1))
-        more = b.icmp_unsigned("!=", rest, i64(0))
-        b.cbranch(b.extract_value(mul, 1), fail, square)
-        b = ir.IRBuilder(square)
-        sq = b.smul_with_overflow(base, base)
-        base2 = b.extract_value(sq, 0)
-        # Overflow in the final, unused squaring does not matter.
-        b.cbranch(b.and_(more, b.extract_value(sq, 1)), fail, back)
-        ir.IRBuilder(back).branch(loop)
-        for phi, first, then in ((acc, i64(1), acc2), (base, fn.args[0], base2), (e, fn.args[1], rest)):
-            phi.add_incoming(first, entry)
-            phi.add_incoming(then, back)
-        b = ir.IRBuilder(done)
-        b.ret(b.insert_value(ir.Constant(ret, [i64(0), ir.Constant(I1, 1)]), acc, 0))
-        ir.IRBuilder(fail).ret(ir.Constant(ret, [i64(0), ir.Constant(I1, 0)]))
-        return fn
-
-    # ---- building blocks ----
-
-    def guard(self, ok):
-        """Bail unless ok."""
-        cont = self.b.append_basic_block("ok")
-        self.b.cbranch(ok, cont, self.bail)
-        self.b.position_at_end(cont)
-
-    def checked(self, op, x, y):
-        r = getattr(self.b, f"{op}_with_overflow")(x, y)
-        self.guard(self.b.not_(self.b.extract_value(r, 1)))
-        return self.b.extract_value(r, 0)
-
-    def add(self, x, y):
-        return self.checked("sadd", x, y)
-
-    def sub(self, x, y):
-        return self.checked("ssub", x, y)
-
-    def mul(self, x, y):
-        return x if is_one(y) else y if is_one(x) else self.checked("smul", x, y)
-
-    def neg(self, x):
-        return self.sub(i64(0), x)
-
-    def iabs(self, x):
-        return self.b.select(self.b.icmp_signed("<", x, i64(0)), self.neg(x), x)
-
-    def call(self, name, *args):
-        fn = self.m.globals.get(f"cb_{name}") or ir.Function(self.m, ir.FunctionType(F64, [F64] * len(args)), f"cb_{name}")
-        return self.b.call(fn, args)
-
-    def intrinsic(self, name, x):
-        return self.b.call(self.m.declare_intrinsic(f"llvm.{name}", [F64]), [x])
-
-    def integer(self, n):
-        return Value(n, i64(1), f64(0.0), True)
-
-    def fraction(self, n, d):
-        """Lowest terms. d must be positive."""
-        if is_one(d):
-            return self.integer(n)
-        g = self.b.call(self.gcd_fn, [self.iabs(n), d])
-        return Value(self.b.sdiv(n, g), self.b.sdiv(d, g), f64(0.0), True)
-
-    def snap(self, f):
-        """norm() for doubles: finite only, and near-integers become exact."""
-        b = self.b
-        size = self.intrinsic("fabs", f)
-        self.guard(b.fcmp_ordered("<", size, f64(math.inf)))
-        r = self.intrinsic("roundeven", f)
-        near = b.and_(b.fcmp_ordered("<", size, f64(1e15)),
-                      b.fcmp_ordered("<", self.intrinsic("fabs", b.fsub(f, r)), f64(1e-9)))
-        return Value(b.fptosi(b.select(near, r, f64(0.0)), I64), b.zext(near, I64), f, None)
-
-    def small(self, n):
-        """Bail unless the double nearest n is n itself."""
-        self.guard(self.b.icmp_unsigned("<=", self.b.add(n, i64(EXACT_DOUBLE)), i64(2 * EXACT_DOUBLE)))
-
-    def exact_to_double(self, v):
-        self.small(v.n)
-        n = self.b.sitofp(v.n, F64)
-        if is_one(v.d):
-            return n
-        self.small(v.d)
-        return self.b.fdiv(n, self.b.sitofp(v.d, F64))
-
-    def is_exact(self, v):
-        return ir.Constant(I1, int(v.exact)) if v.exact is not None else self.b.icmp_unsigned("!=", v.d, i64(0))
-
-    def either(self, cond, known, yes, no):
-        """Branch on cond, or emit one side when the answer is known at compile time."""
-        if known is not None:
-            return yes() if known else no()
-        b, ends = self.b, []
-        blocks = [b.append_basic_block(x) for x in ("yes", "no")]
-        join = b.append_basic_block("join")
-        b.cbranch(cond, *blocks)
-        for block, emit in zip(blocks, (yes, no)):
-            b.position_at_end(block)
-            v = emit()
-            ends.append((v, b.block))
-            b.branch(join)
-        b.position_at_end(join)
-        if not isinstance(ends[0][0], Value):
-            phi = b.phi(F64)
-            for v, block in ends:
-                phi.add_incoming(v, block)
-            return phi
-        phis = [b.phi(t) for t in (I64, I64, F64)]
-        for v, block in ends:
-            for phi, x in zip(phis, v):
-                phi.add_incoming(x, block)
-        kinds = {v.exact for v, _ in ends}
-        return Value(*phis, kinds.pop() if len(kinds) == 1 else None)
-
-    def double(self, v):
-        return self.either(self.is_exact(v), v.exact, lambda: self.exact_to_double(v), lambda: v.f)
-
-    def by_kind(self, args, exact, inexact):
-        """exact(*args) when every operand is exact, otherwise inexact(*doubles)."""
-        kinds = [a.exact for a in args]
-        known = False if False in kinds else True if all(kinds) else None
-        cond = self.is_exact(args[0])
-        for a in args[1:]:
-            cond = self.b.and_(cond, self.is_exact(a))
-        return self.either(cond, known, lambda: exact(*(a._replace(exact=True) for a in args)),
-                           lambda: inexact(*(self.double(a) for a in args)))
-
-    def unsupported(self, *_):
-        self.guard(ir.Constant(I1, 0))
-        return self.integer(i64(0))
-
-    def need_int(self, v):
-        self.guard(self.is_exact(v))
-        self.guard(self.b.icmp_signed("==", v.d, i64(1)))
-        return v.n
-
-    def floor_div(self, p, q):
-        """Floor of p/q for q > 0."""
-        b = self.b
-        t = b.sdiv(p, q)
-        return b.sub(t, b.zext(b.icmp_signed("<", b.srem(p, q), i64(0)), I64))
-
-    # ---- operations ----
+    def __init__(self, shape, kinds):
+        self.g, self.kinds, self.slots = Graph(), iter(kinds), 0
+        v = self.node(shape)
+        if isinstance(v, Exact):
+            self.exact, self.code = True, self.g.finish(v.n, v.d)
+        else:
+            self.exact, self.code = False, self.g.finish(v)
 
     def node(self, tree):
+        """An Exact, or a double Ins."""
         op, *args = tree
+        g = self.g
         if op == "num":
-            slot, self.used = self.used, self.used + 2
-            load = lambda i: self.b.load(self.b.gep(self.args, [i64(i)]))
-            whole = args[0] == 1  # see shape(): the denominator, or 0 for "some fraction"
-            return Value(load(slot), i64(1) if whole else load(slot + 1), f64(0.0), True)
+            slot, self.slots = self.slots, self.slots + 2
+            return Exact(g.param(slot, 0), g.int(1)) if args[0] else Exact(g.param(slot, 1), g.param(slot + 1, 2))
         if op == "const":
-            return Value(i64(0), i64(0), f64(args[0]), False)
+            return g.float(args[0])
         args = [self.node(a) for a in args]
-        name = {"+": "plus", "-": "minus", "*": "times", "/": "over", "//": "floordiv", "%": "mod", "^": "power"}.get(op, op)
-        if hasattr(self, f"op_{name}"):
-            return getattr(self, f"op_{name}")(*args)
-        if op in UNARY:
-            return self.snap(self.call(op, self.double(args[0])))
-        return self.unsupported()
+        if op == "neg":
+            return args[0]._replace(n=g.neg(args[0].n)) if isinstance(args[0], Exact) else g.fun("fneg", args[0])
+        if op == "hypot":
+            a, b = args
+            return self.step("sqrt", self.step("+", self.step("*", a, a), self.step("*", b, b)))
+        return self.step(op, *args)
 
-    def op_neg(self, a):
-        return self.by_kind([a], lambda a: a._replace(n=self.neg(a.n)),
-                            lambda x: Value(i64(0), i64(0), self.b.fneg(x), False))
+    def step(self, op, *args):
+        k = next(self.kinds)
+        if k == "B":
+            raise Unsupported("over 64 bits")
+        if op in LIBM_NAMES and op not in ("log", "cbrt"):
+            return self.snap(self.g.call(op, self.double(args[0])), k)
+        fn = METHODS.get(op)
+        if fn is None:
+            raise Unsupported(op)
+        return fn(self, k, *args)
 
-    def linear(self, op, fop, a, b):
-        return self.by_kind([a, b], lambda a, b: self.fraction(
-            op(self.mul(a.n, b.d), self.mul(b.n, a.d)), self.mul(a.d, b.d)), lambda x, y: self.snap(fop(x, y)))
+    # ---- helpers ----
 
-    def op_plus(self, a, b):
-        return self.linear(self.add, self.b.fadd, a, b)
+    def snap(self, f, k):
+        """norm() for doubles, given what it returned last time."""
+        g = self.g
+        size = g.fun("fabs", f)
+        if k == "F":
+            g.fguard("ge", size, g.float(1e15))
+            g.fguard("lt", size, g.float(sys.float_info.max))
+            return f
+        g.fguard("lt", size, g.float(1e15))
+        r = g.fun("fround", f, 0)
+        off = g.fun("fabs", g.fbin("fsub", f, r))
+        g.fguard("lt" if k == "i" else "ge", off, g.float(1e-9))
+        if k == "q":
+            raise Unsupported("a double cannot become a fraction")
+        return self.whole(g.to_int(r, 10**15)) if k == "i" else f
 
-    def op_minus(self, a, b):
-        return self.linear(self.sub, self.b.fsub, a, b)
+    def whole(self, n):
+        return Exact(n, self.g.int(1))
 
-    def op_times(self, a, b):
-        return self.by_kind([a, b], lambda a, b: self.fraction(self.mul(a.n, b.n), self.mul(a.d, b.d)),
-                            lambda x, y: self.snap(self.b.fmul(x, y)))
+    def reduced(self, n, d, k):
+        """n/d for d > 0, checked to be whole or not as recorded."""
+        g = self.g
+        if k == "i":
+            t, r = g.divrem(n, d)
+            g.guard("eq", r, g.int(0))
+            return self.whole(t)
+        c = g.gcd(g.abs(n), d)
+        return self.is_kind(g.divrem(n, c)[0], g.divrem(d, c)[0], k)
 
-    def ratio(self, a, b):
-        """a/b as p/q with q > 0, not reduced."""
-        self.guard(self.b.icmp_signed("!=", b.n, i64(0)))
-        p, q = self.mul(a.n, b.d), self.mul(b.n, a.d)
-        flip = self.b.icmp_signed("<", q, i64(0))
-        return self.b.select(flip, self.neg(p), p), self.iabs(q)
+    def is_kind(self, n, d, k):
+        """n/d already in lowest terms"""
+        if k not in "iq":
+            raise Unsupported("expected a double")
+        self.g.guard("eq" if k == "i" else "ne", d, self.g.int(1))
+        return self.whole(n) if k == "i" else Exact(n, d)
 
-    def op_over(self, a, b):
-        return self.by_kind([a, b], lambda a, b: self.fraction(*self.ratio(a, b)), lambda x, y: self.snap(self.b.fdiv(x, y)))
+    def double(self, v):
+        if not isinstance(v, Exact):
+            return v
+        self.g.small(v.n)
+        self.g.small(v.d)
+        return self.g.fbin("fdiv", self.g.to_float(v.n), self.g.to_float(v.d))
 
-    def op_floordiv(self, a, b):
-        return self.by_kind([a, b], lambda a, b: self.integer(self.floor_div(*self.ratio(a, b))), self.unsupported)
+    def integer(self, v):
+        if not isinstance(v, Exact) or v.d.hi != 1:
+            raise Unsupported("needs a whole number")
+        return v.n
 
-    def op_mod(self, a, b):
-        def exact(a, b):
-            whole = self.floor_div(*self.ratio(a, b))
-            rest = self.sub(self.mul(a.n, b.d), self.mul(self.mul(b.n, a.d), whole))
-            return self.fraction(rest, self.mul(a.d, b.d))
-        return self.by_kind([a, b], exact, self.unsupported)
+    def cross(self, a, b):
+        """a/b as p/q, not reduced, q != 0"""
+        if not (isinstance(a, Exact) and isinstance(b, Exact)):
+            raise Unsupported("needs exact operands")
+        self.g.guard("ne", b.n, self.g.int(0))
+        return self.g.mul(a.n, b.d), self.g.mul(b.n, a.d)
 
-    def ipow(self, x, e):
-        if is_one(x):
-            return x
-        r = self.b.call(self.pow_fn, [x, e])
-        self.guard(self.b.extract_value(r, 1))
-        return self.b.extract_value(r, 0)
+    def positive(self, p, q):
+        """p/q with the sign moved to p"""
+        g = self.g
+        if q.lo > 0:
+            return p, q
+        return g.select("lt", q, g.int(0), g.neg(p), p), self.nonzero(g.abs(q))
 
-    def op_power(self, a, e):
-        def exact(a, e):
-            count = self.iabs(e.n)
-            n, d = self.ipow(a.n, count), self.ipow(a.d, count)
-            down = self.b.icmp_signed("<", e.n, i64(0))
-            self.guard(self.b.or_(self.b.not_(down), self.b.icmp_signed("!=", n, i64(0))))
-            sign = self.b.select(self.b.icmp_signed("<", n, i64(0)), self.neg(d), d)
-            return Value(self.b.select(down, sign, n), self.b.select(down, self.iabs(n), d), f64(0.0), True)
-        both = self.b.and_(self.is_exact(a), self.b.and_(self.is_exact(e), self.b.icmp_signed("==", e.d, i64(1))))
-        known = False if False in (a.exact, e.exact) else True if a.exact and e.exact and is_one(e.d) else None
-        return self.either(both, known, lambda: exact(a, e),
-                           lambda: self.snap(self.call("pow", self.double(a), self.double(e))))
+    @staticmethod
+    def nonzero(v):
+        v.lo = max(v.lo, 1)
+        return v
 
-    def root(self, v, name, degree):
-        """Square or cube root: exact for perfect powers."""
-        def exact(v):
-            b = self.b
-            self.small(v.n)
-            self.small(v.d)
-            near = self.snap(self.root_of(name, self.exact_to_double(v)))
-            perfect, parts = ir.Constant(I1, 1), []
-            for x in (v.n, v.d):
-                r = b.fptosi(self.intrinsic("roundeven", self.root_of(name, b.sitofp(x, F64))), I64)
-                p = b.mul(r, r) if degree == 2 else b.mul(r, b.mul(r, r))
-                perfect = b.and_(perfect, b.icmp_signed("==", p, x))
-                parts.append(r)
-            return Value(b.select(perfect, parts[0], near.n), b.select(perfect, parts[1], near.d), near.f, None)
-        return self.by_kind([v], exact, lambda x: self.snap(self.root_of(name, x)))
+    def floor_div(self, p, q):
+        """Floor and remainder for q > 0"""
+        g = self.g
+        t, r = g.divrem(p, q)
+        borrow = g.sign_bits(r)
+        rest = g.add(r, g.bit_and(borrow, q))
+        rest.lo, rest.hi = max(rest.lo, 0), min(rest.hi, q.hi - 1)
+        return g.add(t, borrow), rest
 
-    def root_of(self, name, x):
-        if name == "cbrt":
-            return self.call("cbrt", x)
-        self.guard(self.b.fcmp_ordered(">=", x, f64(0.0)))
-        return self.intrinsic("sqrt", x)
+    # ---- operations: (self, recorded kind, *operands) ----
 
-    def op_sqrt(self, v):
-        return self.root(v, "sqrt", 2)
+    def linear(self, k, a, b, op, fop):
+        g = self.g
+        if not (isinstance(a, Exact) and isinstance(b, Exact)):
+            return self.snap(g.fbin(fop, self.double(a), self.double(b)), k)
+        return self.reduced(op(g.mul(a.n, b.d), g.mul(b.n, a.d)), g.mul(a.d, b.d), k)
 
-    def op_cbrt(self, v):
-        return self.root(v, "cbrt", 3)
+    def op_add(self, k, a, b):
+        return self.linear(k, a, b, self.g.add, "fadd")
 
-    def op_hypot(self, a, b):
-        return self.op_sqrt(self.op_plus(self.op_times(a, a), self.op_times(b, b)))
+    def op_sub(self, k, a, b):
+        return self.linear(k, a, b, self.g.sub, "fsub")
 
-    def op_atan2(self, a, b):
-        return self.snap(self.call("atan2", self.double(a), self.double(b)))
+    def op_mul(self, k, a, b):
+        g = self.g
+        if not (isinstance(a, Exact) and isinstance(b, Exact)):
+            return self.snap(g.fbin("fmul", self.double(a), self.double(b)), k)
+        return self.reduced(g.mul(a.n, b.n), g.mul(a.d, b.d), k)
 
-    def op_radians(self, v):
-        return self.snap(self.b.fmul(self.double(v), f64(math.pi / 180)))
+    def op_div(self, k, a, b):
+        g = self.g
+        if not (isinstance(a, Exact) and isinstance(b, Exact)):
+            return self.snap(g.fbin("fdiv", self.double(a), self.double(b)), k)
+        p, q = self.cross(a, b)
+        if k == "i":
+            if q.lo < 0:
+                g.guard("ne", p, g.int(MIN))
+            return self.reduced(p, q, k)
+        return self.reduced(*self.positive(p, q), k)
 
-    def log(self, v, base):
-        x = self.call("log", self.double(v))
-        return self.snap(self.b.fdiv(x, f64(math.log(base))))
+    def op_floordiv(self, k, a, b):
+        return self.whole(self.floor_div(*self.positive(*self.cross(a, b)))[0])
 
-    def op_ln(self, v):
-        return self.log(v, math.e)
+    def op_mod(self, k, a, b):
+        g = self.g
+        p, q = self.cross(a, b)
+        rest = self.floor_div(*self.positive(p, q))[1]
+        return self.reduced(g.select("lt", q, g.int(0), g.neg(rest), rest), g.mul(a.d, b.d), k)
 
-    def op_log(self, v):
-        return self.log(v, 10)
+    def op_pow(self, k, a, e):
+        g = self.g
+        if not (isinstance(a, Exact) and isinstance(e, Exact) and e.d.hi == 1):
+            return self.snap(g.call("pow", self.double(a), self.double(e)), k)
+        zero, one, count = g.int(0), g.int(1), g.abs(e.n)
+        n, d = g.ipow(a.n, count), g.ipow(a.d, count)
+        if e.n.lo < 0:  # the exponent may be negative: maybe flip the fraction
+            g.guard("ne", g.select("lt", e.n, zero, n, one), zero)
+            up = g.select("lt", n, zero, g.neg(d), d)
+            n, d = g.select("lt", e.n, zero, up, n), g.select("lt", e.n, zero, g.abs(n), d)
+        return self.is_kind(n, d, k)
 
-    def table(self, name, values, index):
-        g = self.m.globals.get(name)
-        if g is None:
-            kind = ir.ArrayType(I64, len(values))
-            g = ir.GlobalVariable(self.m, kind, name)
-            g.linkage, g.global_constant, g.initializer = "internal", True, ir.Constant(kind, values)
-        self.guard(self.b.icmp_unsigned("<", index, i64(len(values))))
-        return self.integer(self.b.load(self.b.gep(g, [i64(0), index])))
+    def root(self, k, v, f, power):
+        g = self.g
+        if k == "i" or not isinstance(v, Exact) or v.d.hi == 1:
+            return self.snap(f(self.double(v)), k)  # a whole root survives rounding
+        approx = f(self.double(v))
+        parts, errors = [], []
+        for x in v:
+            r = g.to_int(g.fun("fround", f(g.to_float(x)), 0), 2**27)
+            parts.append(r)
+            errors.append(g.sub(power(r), x))
+        if k == "q":
+            for e in errors:
+                g.guard("eq", e, g.int(0))
+            return Exact(*parts)
+        g.guard("ne", g.bit_or(*errors), g.int(0))
+        return self.snap(approx, k)
 
-    def op_fact(self, v):
-        return self.table("factorials", FACTORIALS, self.need_int(v))
+    def op_sqrt(self, k, v):
+        g = self.g
+        if isinstance(v, Exact):
+            g.guard("ge", v.n, g.int(0))
+        return self.root(k, v, lambda x: g.fun("fsqrt", x), lambda r: g.mul(r, r))
 
-    def op_gamma(self, v):
-        return self.table("factorials", FACTORIALS, self.b.sub(self.need_int(v), i64(1)))
+    def op_cbrt(self, k, v):
+        g = self.g
 
-    def op_fib(self, v):
-        return self.table("fibs", FIBS, self.need_int(v))
+        def cube(r):
+            g.guard("lt", r, g.int(2**20))
+            g.guard("ge", r, g.int(-2**20))
+            return g.mul(g.mul(r, r), r)
+        return self.root(k, v, lambda x: g.call("cbrt", x), cube)
 
-    def op_gcd(self, a, b):
-        return self.integer(self.b.call(self.gcd_fn, [self.iabs(self.need_int(a)), self.iabs(self.need_int(b))]))
+    def log_base(self, k, v, base):
+        return self.snap(self.g.fbin("fdiv", self.g.call("log", self.double(v)), self.g.float(math.log(base))), k)
 
-    def op_lcm(self, a, b):
-        x, y = self.iabs(self.need_int(a)), self.iabs(self.need_int(b))
-        g = self.b.call(self.gcd_fn, [x, y])
-        self.guard(self.b.icmp_signed("!=", g, i64(0)))
-        return self.integer(self.mul(self.b.sdiv(x, g), y))
+    def op_atan2(self, k, a, b):
+        return self.snap(self.g.call("atan2", self.double(a), self.double(b)), k)
 
-    def op_abs(self, v):
-        return self.by_kind([v], lambda v: v._replace(n=self.iabs(v.n)), lambda x: self.snap(self.intrinsic("fabs", x)))
+    def op_radians(self, k, v):
+        return self.snap(self.g.fbin("fmul", self.double(v), self.g.float(math.pi / 180)), k)
 
-    def op_sign(self, v):
-        b = self.b
-        diff = lambda up, down: self.integer(b.sub(b.zext(up, I64), b.zext(down, I64)))
-        return self.by_kind([v], lambda v: diff(b.icmp_signed(">", v.n, i64(0)), b.icmp_signed("<", v.n, i64(0))),
-                            lambda x: diff(b.fcmp_ordered(">", x, f64(0.0)), b.fcmp_ordered("<", x, f64(0.0))))
+    def op_fact(self, k, v):
+        return self.whole(self.g.table(FACTORIALS, self.integer(v)))
 
-    def rounding(self, v, exact, name):
-        def inexact(x):
-            r = self.intrinsic(name, x)
-            self.guard(self.b.fcmp_ordered("<", self.intrinsic("fabs", r), f64(float(EXACT_DOUBLE))))
-            return self.integer(self.b.fptosi(r, I64))
-        return self.by_kind([v], lambda v: v if is_one(v.d) else self.integer(exact(v)), inexact)
+    def op_gamma(self, k, v):
+        return self.whole(self.g.table(FACTORIALS, self.g.sub(self.integer(v), self.g.int(1))))
 
-    def op_floor(self, v):
-        return self.rounding(v, lambda v: self.floor_div(v.n, v.d), "floor")
+    def op_fib(self, k, v):
+        return self.whole(self.g.table(FIBS, self.integer(v)))
 
-    def op_ceil(self, v):
-        return self.rounding(v, lambda v: self.neg(self.floor_div(self.neg(v.n), v.d)), "ceil")
+    def op_gcd(self, k, a, b):
+        g = self.g
+        return self.whole(g.gcd(g.abs(self.integer(a)), g.abs(self.integer(b))))
 
-    def op_trunc(self, v):
-        return self.rounding(v, lambda v: self.b.sdiv(v.n, v.d), "trunc")
+    def op_lcm(self, k, a, b):
+        g = self.g
+        x, y = g.abs(self.integer(a)), g.abs(self.integer(b))
+        c = g.gcd(x, y)
+        g.guard("ne", c, g.int(0))
+        return self.whole(g.mul(g.divrem(x, c)[0], y))
 
-    def op_round(self, v):
-        def exact(v):
-            two = i64(2)
-            r = self.b.sdiv(self.add(self.mul(self.iabs(v.n), two), v.d), self.mul(v.d, two))
-            return self.b.select(self.b.icmp_signed("<", v.n, i64(0)), self.neg(r), r)
-        return self.rounding(v, exact, "round")
+    def op_abs(self, k, v):
+        return v._replace(n=self.g.abs(v.n)) if isinstance(v, Exact) else self.snap(self.g.fun("fabs", v), k)
 
-    def pick(self, a, b, sign):
-        """min or max. A mix of exact and inexact operands is left to the interpreter."""
-        bld = self.b
+    def op_sign(self, k, v):
+        g = self.g
+        if isinstance(v, Exact):
+            zero = g.int(0)
+            return self.whole(g.select("eq", v.n, zero, zero, g.select("lt", v.n, zero, g.int(-1), g.int(1))))
+        x = g.constant(v)  # doubles are never 0 here: norm() makes 0 exact
+        return self.whole(g.int(1 if x > 0 else -1) if x is not None else
+                          g.bit_or(g.sign_bits(g.ins("bits", v)), g.int(1)))
 
-        def inexact(x, y):
-            for v in (a, b):
-                self.guard(bld.not_(self.is_exact(v)))
-            return self.snap(bld.select(bld.fcmp_ordered(sign, y, x), y, x))
+    def rounding(self, v, mode, exact):
+        g = self.g
+        if isinstance(v, Exact):
+            return v if v.d.hi == 1 else self.whole(exact(v.n, v.d))
+        r = g.fun("fround", v, mode)
+        g.fguard("lt", g.fun("fabs", r), g.float(float(EXACT)))
+        return self.whole(g.to_int(r, EXACT))
 
-        def exact(a, b):
-            second = bld.icmp_signed(sign, self.mul(b.n, a.d), self.mul(a.n, b.d))
-            return Value(bld.select(second, b.n, a.n), bld.select(second, b.d, a.d), f64(0.0), True)
-        return self.by_kind([a, b], exact, inexact)
+    def op_floor(self, k, v):
+        return self.rounding(v, 1, lambda n, d: self.floor_div(n, d)[0])
 
-    def op_min(self, a, b):
-        return self.pick(a, b, "<")
+    def op_ceil(self, k, v):
+        return self.rounding(v, 2, lambda n, d: self.g.neg(self.floor_div(self.g.neg(n), d)[0]))
 
-    def op_max(self, a, b):
-        return self.pick(a, b, ">")
+    def op_trunc(self, k, v):
+        return self.rounding(v, 3, lambda n, d: self.g.divrem(n, d)[0])
+
+    def op_round(self, k, v):
+        g = self.g
+        if not isinstance(v, Exact):  # add just under a half, away from zero, then truncate
+            half = g.float(math.nextafter(.5, 0))
+            x = g.constant(v)
+            if x is None:
+                half = g.ins("copysign", half, v, type="f")
+            elif x < 0:
+                half = g.fun("fneg", half)
+            return self.rounding(g.fbin("fadd", v, half), 3, None)
+
+        def exact(n, d):
+            r = g.divrem(g.add(g.mul(g.abs(n), g.int(2)), d), g.mul(d, g.int(2)))[0]
+            return g.select("lt", n, g.int(0), g.neg(r), r)
+        return self.rounding(v, 0, exact)
+
+    def pick(self, k, a, b, cc, fop):
+        g = self.g
+        if isinstance(a, Exact) != isinstance(b, Exact):
+            raise Unsupported("mixed min/max")
+        if not isinstance(a, Exact):
+            return self.snap(g.fbin(fop, a, b), k)
+        p, q = g.mul(b.n, a.d), g.mul(a.n, b.d)
+        return self.is_kind(g.select(cc, p, q, b.n, a.n), g.select(cc, p, q, b.d, a.d), k)
+
+    def op_min(self, k, a, b):
+        return self.pick(k, a, b, "lt", "fmin")
+
+    def op_max(self, k, a, b):
+        return self.pick(k, a, b, "gt", "fmax")
 
 
-for _n in range(3, 11):  # log2 has its own libm function
-    setattr(Compiler, f"op_log{_n}", lambda self, v, base=_n: self.log(v, base))
+METHODS = {name[3:]: fn for name, fn in vars(Compiler).items() if name.startswith("op_")}
+METHODS |= {"+": Compiler.op_add, "-": Compiler.op_sub, "*": Compiler.op_mul, "/": Compiler.op_div,
+            "//": Compiler.op_floordiv, "%": Compiler.op_mod, "^": Compiler.op_pow}
+METHODS |= {name: lambda self, k, v, base=base: self.log_base(k, v, base)
+            for name, base in [("ln", math.e), ("log", 10)] + [(f"log{n}", n) for n in range(3, 11)]}
 
-FACTORIALS = [math.factorial(n) for n in range(21)]
-FIBS = [0, 1]
-while FIBS[-1] + FIBS[-2] <= INT_MAX:
-    FIBS.append(FIBS[-1] + FIBS[-2])
+
+# ---------------------------------------------------------------- registers and machine code
+
+RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 = range(16)
+SAVED = (RBP, R12, R13, R14, R15)  # survive calls
+FREE = (RCX, RSI, R8, R9, R10)
+# Scratch, never allocated: rax, rdx, r11, xmm14, xmm15. The argument buffer is in rdi, or rbx if there are calls.
+Mem = namedtuple("Mem", "base disp")
+Pool = namedtuple("Pool", "data")  # a constant stored after the code
+CC = {"eq": 4, "ne": 5, "lt": 12, "ge": 13, "le": 14, "gt": 15}
+FLIP = {"eq": "ne", "ne": "eq", "lt": "ge", "ge": "lt", "le": "gt", "gt": "le"}
+SIGN, MAGNITUDE = Pool(struct.pack("<QQ", 1 << 63, 1 << 63)), Pool(struct.pack("<QQ", 2**63 - 1, 2**63 - 1))
+FBIN = {"fadd": 0x58, "fmul": 0x59, "fsub": 0x5C, "fmin": 0x5D, "fdiv": 0x5E, "fmax": 0x5F}
+
+
+class Assembler:
+    def __init__(self, code):
+        self.code, self.out = code, bytearray()
+        self.bails, self.pool_refs = [], []
+        self.base = RBX if any(v.op == "call" for v in code) else RDI
+        self.slots, self.used = 0, set()
+        self.allocate()
+        saved = [RBX] * (self.base == RBX) + sorted(self.used & set(SAVED))
+        frame = self.slots * 8
+        if self.base == RBX and (len(saved) * 8 + frame) % 16 != 8:
+            frame += 8  # calls need rsp aligned to 16
+        for r in saved:
+            self.raw(b"\x41" * (r > 7) + bytes([0x50 + (r & 7)]))
+        if frame:
+            self.op(0x81, 5, RSP, imm=struct.pack("<i", frame))
+        if self.base == RBX:
+            self.op(0x8B, RBX, RDI)
+        for v in code:
+            getattr(self, "do_" + v.op)(v)
+        leave = lambda: (self.op(0x81, 0, RSP, imm=struct.pack("<i", frame)) if frame else None,
+                         [self.raw(b"\x41" * (r > 7) + bytes([0x58 + (r & 7)])) for r in reversed(saved)], self.raw(b"\xC3"))
+        self.raw(b"\xB8\x01\0\0\0")  # mov eax, 1
+        leave()
+        if self.bails:
+            for at in self.bails:
+                self.patch32(at)
+            self.raw(b"\x31\xC0")  # xor eax, eax
+            leave()
+        self.size = len(self.out)
+        self.place_pool()
+
+    # ---- register allocation: linear scan over straight-line code ----
+
+    def allocate(self):
+        code = self.code
+        for i, v in enumerate(code):
+            for a in v.args:
+                if v.op != "rem":  # reads rdx right after its divrem, not the quotient
+                    a.last = i
+        calls = [i for i, v in enumerate(code) if v.op == "call"]
+        free = {"i": list(FREE + SAVED), "f": list(range(14))}
+        active = []
+        for i, v in enumerate(code):
+            for a in [a for a in active if a.last <= i]:
+                active.remove(a)
+                free[a.type].append(a.loc)
+            if v.type is None or v.last < 0:
+                continue
+            crosses = any(i < c < v.last for c in calls)
+            pool = [r for r in free[v.type] if not crosses or (v.type == "i" and r in SAVED)]
+            if not pool:
+                v.loc = Mem(RSP, self.slots * 8)
+                self.slots += 1
+                continue
+            hint = v.args[0].loc if v.args and v.args[0].type == v.type else None
+            v.loc = hint if hint in pool else min(pool, key=lambda r: (r in SAVED, r) if v.type == "i" else r)
+            free[v.type].remove(v.loc)
+            active.append(v)
+            if v.type == "i":
+                self.used.add(v.loc)
+
+    def at(self, v):
+        """Where a value lives: register, Mem, Pool, or a Python int for a constant."""
+        if v.op == "int":
+            return v.imm
+        return Pool(v.imm) if v.op == "float" else Mem(self.base, 16 + 8 * v.imm) if v.op == "param" else v.loc
+
+    # ---- encoding ----
+
+    def raw(self, data):
+        self.out += data
+
+    def op(self, opcode, reg, rm, w=1, prefix=b"", imm=b"", index=None):
+        """[prefix] REX opcode ModRM. rm is a register, Mem or Pool. Opcodes over 0xFF start with 0F."""
+        base = rm if isinstance(rm, int) else rm.base if isinstance(rm, Mem) else 0
+        rex = w << 3 | (reg > 7) << 2 | ((index or 0) > 7) << 1 | (base > 7)
+        self.raw(prefix + (bytes([0x40 | rex]) if rex else b""))
+        self.raw(opcode.to_bytes(3 if opcode > 0xFFFF else 2 if opcode > 0xFF else 1, "big"))
+        r = (reg & 7) << 3
+        if isinstance(rm, int):
+            self.raw(bytes([0xC0 | r | (rm & 7)]) + imm)
+        elif isinstance(rm, Pool):
+            self.raw(bytes([r | 5]))
+            self.pool_refs.append((len(self.out), rm.data, len(imm)))
+            self.raw(b"\0\0\0\0" + imm)
+        elif index is not None:  # [base + index*8]
+            self.raw(bytes([0x40 | r | 4, 0xC0 | (index & 7) << 3 | (base & 7), 0]) + imm)
+        else:
+            short = -128 <= rm.disp < 128
+            self.raw(bytes([(0x40 if short else 0x80) | r | (base & 7)]) + (b"\x24" if base & 7 == 4 else b"") +
+                     struct.pack("<b" if short else "<i", rm.disp) + imm)
+
+    def patch32(self, at):
+        self.out[at:at + 4] = struct.pack("<i", len(self.out) - at - 4)
+
+    def bail_if(self, cc):
+        self.raw(bytes([0x0F, 0x80 | cc]))
+        self.bails.append(len(self.out))
+        self.raw(b"\0\0\0\0")
+
+    def jump(self, opcode):
+        """Short forward jump; land() sets the target."""
+        self.raw(bytes([opcode, 0]))
+        return len(self.out)
+
+    def land(self, at):
+        self.out[at - 1] = len(self.out) - at
+
+    def loop_to(self, opcode, target):
+        self.raw(bytes([opcode, (target - len(self.out) - 2) & 0xFF]))
+
+    def place_pool(self):
+        self.raw(b"\xCC" * (-len(self.out) % 16))
+        where = {}
+        for at, data, after in sorted(self.pool_refs, key=lambda r: -len(r[1])):  # 16-byte masks first
+            if data not in where:
+                where[data] = len(self.out)
+                self.raw(data)
+            self.out[at:at + 4] = struct.pack("<i", where[data] - at - 4 - after)
+
+    # ---- moves ----
+
+    def load(self, reg, src):
+        if isinstance(src, (Mem, Pool)):
+            self.op(0x8B, reg, src)
+        elif src is not None and isinstance(src, int):
+            if src != reg:
+                self.op(0x8B, reg, src)
+
+    def load_value(self, reg, v):
+        """Any whole-number value into a register."""
+        if v.op != "int":
+            return self.load(reg, v.loc if v.op != "param" else self.at(v))
+        n = v.imm
+        if n == 0:
+            self.op(0x31, reg, reg, w=0)
+        elif 0 < n < 2**32:
+            self.raw(b"\x41" * (reg > 7) + bytes([0xB8 + (reg & 7)]) + struct.pack("<I", n))
+        elif -2**31 <= n < 0:
+            self.op(0xC7, 0, reg, imm=struct.pack("<i", n))
+        else:
+            self.address(reg, n & 2**64 - 1)
+
+    def address(self, reg, n):
+        self.raw(bytes([0x49 if reg > 7 else 0x48, 0xB8 + (reg & 7)]) + struct.pack("<Q", n))
+
+    def operand(self, v, scratch=R11):
+        """A register or Mem holding v."""
+        if v.op == "int":
+            self.load_value(scratch, v)
+            return scratch
+        return self.at(v)
+
+    def store(self, dst, reg):
+        if dst is not None and dst != reg:
+            self.op(0x89, reg, dst)
+
+    def fload(self, reg, src):
+        if isinstance(src, int):
+            if src != reg:
+                self.op(0x0F28, reg, src, w=0)
+        else:
+            self.op(0x0F10, reg, src, w=0, prefix=b"\xF2")
+
+    def fstore(self, dst, reg):
+        if isinstance(dst, int):
+            self.fload(dst, reg)
+        elif dst is not None:
+            self.op(0x0F11, reg, dst, w=0, prefix=b"\xF2")
+
+    def target(self, v, avoid, scratch):
+        """Compute straight into v's register unless that would destroy an operand."""
+        return v.loc if isinstance(v.loc, int) and v.loc != avoid else scratch
+
+    # ---- whole numbers ----
+
+    def binary(self, v, opcode, digit, commutes=True):
+        a, b = v.args
+        if commutes and b.type == "i" and b.op != "int" and isinstance(v.loc, int) and self.at(b) == v.loc:
+            a, b = b, a
+        same = a is b
+        w = self.target(v, None if same or b.op == "int" else self.at(b), RAX)
+        self.load_value(w, a)
+        if b.op == "int" and -2**31 <= b.imm < 2**31 and digit is not None:
+            short = -128 <= b.imm < 128
+            self.op(0x83 if short else 0x81, digit, w, imm=struct.pack("<b" if short else "<i", b.imm))
+        else:
+            self.op(opcode, w, w if same else self.operand(b))
+        if v.check:
+            self.bail_if(0)
+        self.store(v.loc, w)
+
+    def do_add(self, v):
+        self.binary(v, 0x03, 0)
+
+    def do_sub(self, v):
+        self.binary(v, 0x2B, 5, commutes=False)
+
+    def do_mul(self, v):
+        self.binary(v, 0x0FAF, None)
+
+    def do_and(self, v):
+        self.binary(v, 0x23, 4)
+
+    def do_or(self, v):
+        self.binary(v, 0x0B, 1)
+
+    def do_neg(self, v):
+        w = self.target(v, None, RAX)
+        self.load_value(w, v.args[0])
+        self.op(0xF7, 3, w)
+        if v.check:
+            self.bail_if(0)
+        self.store(v.loc, w)
+
+    def do_abs(self, v):
+        x = self.operand(v.args[0])
+        self.load(RAX, x)
+        self.op(0xF7, 3, RAX)
+        if v.check:
+            self.bail_if(0)
+        self.op(0x0F48, RAX, x)  # cmovs: -x is negative, so keep x
+        self.store(v.loc, RAX)
+
+    def do_sar63(self, v):
+        w = self.target(v, None, RAX)
+        self.load_value(w, v.args[0])
+        self.op(0xC1, 7, w, imm=b"\x3F")
+        self.store(v.loc, w)
+
+    def small_or_wide(self, q):
+        """Unsigned rax / q, using the much faster 32-bit divide when both fit. Clobbers rdx."""
+        self.load(RDX, RAX)
+        self.op(0x0B, RDX, q)
+        self.op(0xC1, 5, RDX, imm=b"\x20")
+        wide = self.jump(0x75)
+        self.op(0xF7, 6, q, w=0)
+        done = self.jump(0xEB)
+        self.land(wide)
+        self.op(0x31, RDX, RDX, w=0)
+        self.op(0xF7, 6, q)
+        self.land(done)
+
+    def do_divrem(self, v):
+        p, q = v.args
+        rm = self.operand(q)
+        self.load_value(RAX, p)
+        if p.lo >= 0 and q.lo > 0:
+            self.small_or_wide(rm)
+        else:
+            self.raw(b"\x48\x99")  # cqo
+            self.op(0xF7, 7, rm)
+        self.store(v.loc, RAX)
+
+    def do_rem(self, v):
+        self.store(v.loc, RDX)
+
+    def do_gcd(self, v):
+        a, b = v.args
+        self.load_value(RAX, a)
+        self.load_value(R11, b)
+        self.op(0x85, R11, R11)
+        done = self.jump(0x74)
+        top = len(self.out)
+        self.small_or_wide(R11)
+        self.load(RAX, R11)
+        self.load(R11, RDX)
+        self.op(0x85, R11, R11)
+        self.loop_to(0x75, top)
+        self.land(done)
+        self.store(v.loc, RAX)
+
+    def do_ipow(self, v):
+        base, e = v.args
+        self.load_value(RDX, base)
+        self.load_value(R11, e)
+        self.raw(b"\xB8\x01\0\0\0")  # result = 1
+        top = len(self.out)
+        self.raw(b"\x41\xF6\xC3\x01")  # test r11b, 1
+        even = self.jump(0x74)
+        self.op(0x0FAF, RAX, RDX)
+        self.bail_if(0)
+        self.land(even)
+        self.op(0xD1, 5, R11)  # shr r11, 1
+        done = self.jump(0x74)
+        self.op(0x0FAF, RDX, RDX)
+        self.bail_if(0)
+        self.loop_to(0xEB, top)
+        self.land(done)
+        self.store(v.loc, RAX)
+
+    def do_table(self, v):
+        i = self.at(v.args[0])
+        if not isinstance(i, int):
+            self.load(RAX, i)
+            i = RAX
+        self.address(R11, v.imm)
+        w = self.target(v, None, RAX)
+        self.op(0x8B, w, Mem(R11, 0), index=i)
+        self.store(v.loc, w)
+
+    def compare(self, a, b):
+        x = self.at(a) if a.op != "int" else None
+        if x is None or (isinstance(x, Mem) and (b.op != "int" or not -2**31 <= b.imm < 2**31)):
+            self.load_value(R11, a)
+            x = R11
+        if b.op == "int" and -2**31 <= b.imm < 2**31:
+            if b.imm == 0 and isinstance(x, int):
+                return self.op(0x85, x, x)
+            short = -128 <= b.imm < 128
+            return self.op(0x83 if short else 0x81, 7, x, imm=struct.pack("<b" if short else "<i", b.imm))
+        if b.op == "int":
+            self.address(RDX, b.imm & 2**64 - 1)
+        self.op(0x3B, x, RDX if b.op == "int" else self.at(b))
+
+    def do_guard(self, v):
+        self.compare(*v.args)
+        self.bail_if(CC[FLIP[v.imm]])
+
+    def do_select(self, v):
+        a, b, x, y = v.args
+        self.load_value(RAX, y)
+        if b.op == "int" and not -2**31 <= b.imm < 2**31:
+            raise Unsupported("select against a big constant")
+        self.compare(a, b)
+        if x.op == "int":
+            n = x.imm & 2**64 - 1
+            self.address(RDX, n)  # mov leaves the flags alone
+        self.op(0x0F40 | CC[v.imm], RAX, RDX if x.op == "int" else self.at(x))
+        self.store(v.loc, RAX)
+
+    def do_small(self, v):
+        self.address(RAX, EXACT)
+        self.op(0x03, RAX, self.at(v.args[0]))
+        self.op(0xC1, 5, RAX, imm=b"\x36")  # nonzero unless 0 <= x + 2^53 < 2^54
+        self.bail_if(5)
+
+    # ---- doubles ----
+
+    def fbinary(self, v):
+        a, b = v.args
+        if v.op in ("fadd", "fmul") and isinstance(v.loc, int) and self.at(b) == v.loc:
+            a, b = b, a
+        w = self.target(v, None if a is b else self.at(b), 15)
+        self.fload(w, self.at(a))
+        self.op(0x0F00 | FBIN[v.op], w, w if a is b else self.at(b), w=0, prefix=b"\xF2")
+        self.fstore(v.loc, w)
+
+    do_fadd = do_fsub = do_fmul = do_fdiv = do_fmin = do_fmax = fbinary
+
+    def mask(self, v, opcode, pool):
+        w = self.target(v, None, 15)
+        self.fload(w, self.at(v.args[0]))
+        self.op(opcode, w, pool, w=0)
+        self.fstore(v.loc, w)
+
+    def do_fabs(self, v):
+        self.mask(v, 0x0F54, MAGNITUDE)
+
+    def do_fneg(self, v):
+        self.mask(v, 0x0F57, SIGN)
+
+    def do_copysign(self, v):
+        size, sign = v.args  # size is a positive constant
+        self.fload(15, self.at(sign))
+        self.op(0x0F54, 15, SIGN, w=0)
+        self.fload(14, self.at(size))
+        self.op(0x0F56, 15, 14, w=0)
+        self.fstore(v.loc, 15)
+
+    def do_fsqrt(self, v):
+        w = self.target(v, None, 15)
+        self.op(0x0F51, w, self.at(v.args[0]), w=0, prefix=b"\xF2")
+        self.fstore(v.loc, w)
+
+    def do_fround(self, v):
+        w = self.target(v, None, 15)
+        self.op(0x0F3A0B, w, self.at(v.args[0]), w=0, prefix=b"\x66", imm=bytes([8 | v.imm]))
+        self.fstore(v.loc, w)
+
+    def do_i2f(self, v):
+        w = self.target(v, None, 15)
+        self.op(0x0F57, w, w, w=0)  # breaks a false dependency
+        self.op(0x0F2A, w, self.at(v.args[0]), prefix=b"\xF2")
+        self.fstore(v.loc, w)
+
+    def do_f2i(self, v):
+        w = self.target(v, None, RAX)
+        self.op(0x0F2C, w, self.at(v.args[0]), prefix=b"\xF2")
+        self.store(v.loc, w)
+
+    def do_bits(self, v):
+        self.fload(15, self.at(v.args[0]))
+        self.op(0x0F7E, 15, RAX, prefix=b"\x66")
+        self.store(v.loc, RAX)
+
+    def do_fguard(self, v):
+        a, b = v.args if v.imm == "ge" else v.args[::-1]
+        x = self.at(a)
+        if not isinstance(x, int):
+            self.fload(15, x)
+            x = 15
+        self.op(0x0F2E, x, self.at(b), w=0, prefix=b"\x66")
+        self.bail_if(2 if v.imm == "ge" else 6)  # jb / jbe, both also taken for NaN
+
+    def do_call(self, v):
+        locs = [self.at(a) for a in v.args]
+        if len(locs) == 2 and locs[1] == 0:
+            self.fload(15, 0)
+            locs[1] = 15
+        for reg, src in enumerate(locs):
+            self.fload(reg, src)
+        self.address(RAX, LIBM[v.imm][1])
+        self.raw(b"\xFF\xD0")
+        self.fstore(v.loc, 0)
+
+    def do_ret(self, v):
+        for i, x in enumerate(v.args):
+            slot = Mem(self.base, 8 * i)
+            if x.type == "f":
+                self.fload(15, self.at(x))
+                self.fstore(slot, 15)
+            elif x.op == "int" and -2**31 <= x.imm < 2**31:
+                self.op(0xC7, 0, slot, imm=struct.pack("<i", x.imm))
+            else:
+                self.load_value(RAX, x)
+                self.store(slot, RAX)
+
+
+# ---------------------------------------------------------------- running traces
+
+class Trace:
+    """Executable machine code. Pages are writable first, then executable, never both."""
+
+    def __init__(self, shape, kinds):
+        c = Compiler(shape, kinds)
+        a = Assembler(c.code)
+        self.ir, self.exact, self.machine_code = c.code, c.exact, bytes(a.out[:a.size])
+        self.buffer = (ctypes.c_int64 * (2 + c.slots))()
+        self.pages = mmap.mmap(-1, max(1, len(a.out)), prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        self.pages.write(bytes(a.out))
+        address = ctypes.addressof(ctypes.c_char.from_buffer(self.pages))
+        if MPROTECT(address, len(a.out), mmap.PROT_READ | mmap.PROT_EXEC):
+            raise OSError(ctypes.get_errno(), "mprotect")
+        self.call = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(address)
+
+    def run(self, literals):
+        """The value, or None after a bail."""
+        b = self.buffer
+        b[2:] = literals
+        if not self.call(b):
+            return None
+        return Fraction(b[0], b[1]) if self.exact else ctypes.c_double.from_buffer(b).value
+
+
+if SUPPORTED:
+    MPROTECT = ctypes.CDLL(None, use_errno=True).mprotect
+    MPROTECT.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+
+cache = OrderedDict()  # shape -> {kinds: Trace, or None if unsupported}
 
 
 def shape(tree, literals):
@@ -467,93 +1079,68 @@ def shape(tree, literals):
     if op == "num":
         v = args[0]
         literals += (v.numerator, v.denominator)
-        return "num", int(v.denominator == 1)
+        return "num", v.denominator == 1
     return tree if op == "const" else (op, *(shape(a, literals) for a in args))
 
 
-def size(tree):
-    return 1 + sum(size(a) for a in tree[1:] if isinstance(a, tuple))
-
-
-def optimized(tree):
-    """(LLVM module, target machine) for a shape."""
-    mod = llvm.parse_assembly(str(Compiler(tree).m))
-    mod.verify()
-    tm = machine()
-    passes = llvm.create_pass_builder(tm, llvm.create_pipeline_tuning_options(speed_level=3))
-    passes.getModulePassManager().run(mod, passes)
-    return mod, tm
-
-
-cache = OrderedDict()  # shape -> (function, engine), or None if it failed to compile
-pending = set()
-compiles = 0
-lock = threading.Lock()  # guards cache and pending
-worker = ThreadPoolExecutor(1, "jit")
-
-
-def compile_shape(key):
-    try:
-        entry = build(key)
-    except Exception:
-        logging.getLogger("counting.jit").exception("could not compile %s", key)
-        entry = None
-    evicted = None
-    with lock:
-        cache[key] = entry
-        pending.discard(key)
-        if len(cache) > MAX_CACHED:
-            evicted = cache.popitem(last=False)
-    del evicted  # frees the machine code, outside the lock
-    return entry
-
-
-def lookup(key, wait):
-    global compiles
-    with lock:
-        if key in cache:
-            cache.move_to_end(key)
-            return cache[key]
-        if not wait:
-            if key not in pending and len(pending) < MAX_PENDING and compiles < MAX_COMPILES:
-                pending.add(key)
-                compiles += 1
-                worker.submit(compile_shape, key)
-            return None
-    return compile_shape(key)
-
-
-def build(tree):
-    mod, tm = optimized(tree)
-    engine = llvm.create_mcjit_compiler(mod, tm)
-    engine.finalize_object()
-    p64 = ctypes.POINTER(ctypes.c_int64)
-    fn = ctypes.PYFUNCTYPE(ctypes.c_int, p64, p64, ctypes.POINTER(ctypes.c_double))(engine.get_function_address("expr"))
-    return fn, engine  # the engine owns the machine code
-
-
-def run(tree, wait=False):
-    """The value as a Fraction or float, or None if the interpreter must decide.
-
-    wait=True compiles a new shape right away instead of in the background.
-    """
-    if size(tree) > MAX_NODES:
-        return None
+def run(tree):
+    """(value or None, shape). None means the interpreter must answer, then learn() may help next time."""
+    if not SUPPORTED:
+        return None, None
     literals = []
     key = shape(tree, literals)
-    if max(literals, default=0) > INT_MAX:
-        return None
-    entry = lookup(key, wait)
-    if entry is None:
-        return None
-    fn, _engine = entry
-    out, f = (ctypes.c_int64 * 2)(), ctypes.c_double()
-    if not fn((ctypes.c_int64 * max(1, len(literals)))(*literals), out, f):
-        return None
-    return Fraction(out[0], out[1]) if out[1] else f.value
+    if max(literals, default=0) > MAX:
+        return None, None
+    traces = cache.get(key)
+    if traces:
+        cache.move_to_end(key)
+        for t in traces.values():
+            v = t and t.run(literals)
+            if v is not None:
+                return v, key
+    return None, key
 
 
-if __name__ == "__main__":  # python jit.py '2^3-1' prints the machine code
+def learn(key, kinds):
+    """Compile a shape for the kinds that the interpreter just saw."""
+    traces = cache.setdefault(key, {})
+    kinds = "".join(kinds)
+    if kinds in traces or len(traces) >= MAX_TRACES:
+        return
+    try:
+        traces[kinds] = Trace(key, kinds)
+    except Unsupported:
+        traces[kinds] = None
+    except Exception:
+        log.exception("could not compile %s for %s", key, kinds)
+        traces[kinds] = None
+    if len(cache) > MAX_SHAPES:
+        cache.popitem(last=False)
+
+
+def main(text):  # python jit.py '2^3-1' shows the optimized IR and the machine code
     import maths
-    _mod, _tm = optimized(shape(maths.Parser(sys.argv[1]).parse(), []))
-    print(_tm.emit_assembly(_mod))
+    tree, kinds = maths.Parser(text).parse(), []
+    maths.interpret(tree, kinds)
+    t = Trace(shape(tree, []), "".join(kinds))
+    names = {}
+    show = lambda a: str(a.imm) if a.op == "int" else str(Graph.constant(a)) if a.op == "float" else \
+        f"arg{a.imm}" if a.op == "param" else names[id(a)]
+    for v in t.ir:
+        names[id(v)] = f"v{len(names)}"
+        left = f"{names[id(v)]} = " if v.type else ""
+        print(f"  {left}{v.op}{'!' if v.check else ''} {v.imm if v.op in ('guard', 'fguard', 'select', 'call', 'fround') else ''} "
+              + ", ".join(map(show, v.args)))
+    print(f"\n{len(t.machine_code)} bytes: {t.machine_code.hex()}\n")
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(t.machine_code)
+        f.flush()
+        try:
+            print(subprocess.run(["objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel", "--no-show-raw-insn", f.name],
+                                 capture_output=True, text=True).stdout.split("<.data>:\n")[-1])
+        except FileNotFoundError:
+            print("Install binutils to see it disassembled.")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

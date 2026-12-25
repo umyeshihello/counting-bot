@@ -117,7 +117,7 @@ FUNCS |= {"abs": abs, "cbrt": cbrt, "fact": factorial, "factorial": factorial, "
           "ln": log(math.e), "log": log(10), "round": round_half_up, "sign": lambda v: (v > 0) - (v < 0),
           "sqrt": sqrt}
 FUNCS2 = {"atan2": math.atan2, "gcd": lambda a, b: math.gcd(integer(a), integer(b)),
-          "hypot": lambda a, b: sqrt(norm(norm(a * a) + norm(b * b))),
+          "hypot": None,  # interpret() spells it out as sqrt(a*a + b*b)
           "lcm": lambda a, b: math.lcm(integer(a), integer(b)), "max": max, "min": min, "pow": power}
 CONSTS = {"pi": math.pi, "e": math.e, "tau": math.tau, "phi": (1 + math.sqrt(5)) / 2}
 
@@ -207,26 +207,41 @@ class Parser:
         raise MathError("not an expression")
 
 
-def interpret(node):
+def interpret(node, kinds):
+    """Evaluate a tree, appending the kind of each operation's result for the JIT."""
     op, *args = node
     if op in ("num", "const"):
         return args[0]
-    args = [interpret(a) for a in args]
-    return -args[0] if op == "neg" else norm(OPS[op](*args))
+    args = [interpret(a, kinds) for a in args]
+
+    def step(op, *args):
+        v = norm(OPS[op](*args))
+        kinds.append(jit.kind(v))
+        return v
+    if op == "neg":
+        return -args[0]
+    if op == "hypot":
+        a, b = args
+        return step("sqrt", step("+", step("*", a, a), step("*", b, b)))
+    return step(op, *args)
 
 
-def evaluate(text, native=True, wait=False):
-    """Return a Fraction or float; raise MathError for anything invalid.
-
-    native and wait choose the engine, for tests. They never change the answer.
-    """
+def evaluate(text, native=True):
+    """Return a Fraction or float; raise MathError for anything invalid. native=False is for tests."""
     if len(text) > 200:
         raise MathError("expression is too long")
     text = text.replace("×", "*").replace("÷", "/").replace("−", "-")
     try:
         tree = Parser(text).parse()
-        v = jit.run(tree, wait) if native and tree[0] not in ("num", "const") else None
-        return norm(interpret(tree) if v is None else v)
+        v = key = None
+        if native and tree[0] not in ("num", "const"):
+            v, key = jit.run(tree)
+        if v is None:
+            kinds = []
+            v = interpret(tree, kinds)
+            if key:
+                jit.learn(key, kinds)
+        return norm(v)
     except (ArithmeticError, ValueError, RecursionError, TypeError) as e:
         raise MathError(str(e)[:100] or "cannot evaluate") from e
 
