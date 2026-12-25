@@ -1,8 +1,13 @@
 """Counting rules and storage."""
+import asyncio
+import contextlib
 import re
 import sqlite3
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
+
+import asqlite
 
 import maths
 from sandbox import Result
@@ -72,33 +77,95 @@ class Outcome:
     reason: str = ""
 
 
+@dataclass
+class Settings:
+    """What on_message needs before it may await anything, so it is kept in memory."""
+    channel: int | None = None
+    maths: bool = True
+    code: bool = True
+
+
 class Game:
-    def __init__(self, path: str) -> None:
-        self.db = sqlite3.connect(path, isolation_level=None)
-        self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.executescript(SCHEMA)
+    """All storage, over one connection.
 
-    def q(self, sql: str, *args: object) -> list[sqlite3.Row]:
-        return self.db.execute(sql, args).fetchall()
+    A transaction spans several awaits, so every method holds the lock while it uses the connection.
+    Methods starting with _ expect the caller to hold it.
+    """
 
-    def guild(self, gid: int) -> sqlite3.Row:
-        self.db.execute("INSERT OR IGNORE INTO guilds(id) VALUES(?)", (gid,))
-        return self.q("SELECT * FROM guilds WHERE id=?", gid)[0]
+    def __init__(self, db: asqlite.Connection) -> None:
+        self.db = db
+        self.lock = asyncio.Lock()
+        self.known: dict[int, Settings] = {}
 
-    def set(self, gid: int, **fields: int | None) -> None:
-        self.guild(gid)
+    @classmethod
+    @contextlib.asynccontextmanager
+    async def open(cls, path: str) -> AsyncIterator[Game]:
+        async with asqlite.connect(path) as db:
+            async with db.executescript(SCHEMA):
+                pass
+            game = cls(db)
+            for g in await db.fetchall("SELECT * FROM guilds"):
+                game._remember(g)
+            yield game
+
+    def settings(self, gid: int) -> Settings:
+        return self.known.get(gid) or Settings()
+
+    def _remember(self, g: sqlite3.Row) -> None:
+        self.known[g["id"]] = Settings(g["channel"], bool(g["maths"]), bool(g["code"]))
+
+    async def _run(self, sql: str, *args: object) -> None:
+        async with self.db.execute(sql, args):
+            pass
+
+    async def _guild(self, gid: int) -> sqlite3.Row:
+        await self._run("INSERT OR IGNORE INTO guilds(id) VALUES(?)", gid)
+        return (await self.db.fetchall("SELECT * FROM guilds WHERE id=?", gid))[0]
+
+    async def _set(self, gid: int, **fields: int | None) -> None:
         cols = ",".join(f"{k}=?" for k in fields)  # names come from our own keyword arguments
-        self.db.execute(f"UPDATE guilds SET {cols} WHERE id=?", (*fields.values(), gid))
+        await self._run(f"UPDATE guilds SET {cols} WHERE id=?", *fields.values(), gid)
 
-    def play(self, gid: int, uid: int, number: int | None, msg_id: int) -> Outcome:
+    async def q(self, sql: str, *args: object) -> list[sqlite3.Row]:
+        async with self.lock:
+            return await self.db.fetchall(sql, args)
+
+    async def guild(self, gid: int) -> sqlite3.Row:
+        async with self.lock:
+            return await self._guild(gid)
+
+    async def set(self, gid: int, **fields: int | None) -> None:
+        async with self.lock:
+            async with self.db.transaction():
+                await self._guild(gid)
+                await self._set(gid, **fields)
+                g = await self._guild(gid)
+            self._remember(g)
+
+    async def forget(self, gid: int, channel: int, msg_id: int) -> sqlite3.Row | None:
+        """If the message is the last number counted, forget it and return the server's row. Works once per message."""
+        async with self.lock, self.db.transaction():
+            g = await self._guild(gid)
+            if (g["channel"], g["last_msg"]) != (channel, msg_id):
+                return None
+            await self._set(gid, last_msg=None)
+            return g
+
+    async def add_failrole(self, gid: int, uid: int, role: int, expires: int) -> None:
+        async with self.lock:
+            await self._run("INSERT OR REPLACE INTO failroles VALUES(?,?,?,?)", gid, uid, role, expires)
+
+    async def remove_failrole(self, gid: int, uid: int, role: int) -> None:
+        async with self.lock:
+            await self._run("DELETE FROM failroles WHERE guild=? AND user=? AND role=?", gid, uid, role)
+
+    async def play(self, gid: int, uid: int, number: int | None, msg_id: int) -> Outcome:
         """Apply one message. number=None means it was not a number."""
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            return self._play(gid, uid, number, msg_id)
+        async with self.lock, self.db.transaction():
+            return await self._play(gid, uid, number, msg_id)
 
-    def _play(self, gid: int, uid: int, number: int | None, msg_id: int) -> Outcome:
-        g = self.guild(gid)
+    async def _play(self, gid: int, uid: int, number: int | None, msg_id: int) -> Outcome:
+        g = await self._guild(gid)
         if number is None and not g["numbersonly"]:
             return Outcome("ignored")
         nxt = g["count"] + 1
@@ -110,16 +177,16 @@ class Game:
             reason = "Wrong number"
         else:
             record = nxt > g["high"]
-            self.set(gid, count=nxt, total=g["total"] + 1, last_user=uid, last_msg=msg_id)
+            await self._set(gid, count=nxt, total=g["total"] + 1, last_user=uid, last_msg=msg_id)
             if record:
-                self.set(gid, high=nxt, high_at=int(time.time()))
-            self.db.execute(
+                await self._set(gid, high=nxt, high_at=int(time.time()))
+            await self._run(
                 "INSERT INTO members(guild,user,correct,best) VALUES(?,?,1,?) ON CONFLICT DO "
-                "UPDATE SET correct=correct+1, best=max(best,excluded.best)", (gid, uid, nxt))
+                "UPDATE SET correct=correct+1, best=max(best,excluded.best)", gid, uid, nxt)
             return Outcome("ok", nxt, g["count"], record)
         if g["count"] == 0:
             return Outcome("zero", reason=reason)
-        self.db.execute("INSERT INTO members(guild,user,wrong) VALUES(?,?,1) ON CONFLICT DO "
-                        "UPDATE SET wrong=wrong+1", (gid, uid))
-        self.set(gid, count=0, last_user=None, last_msg=None)
+        await self._run("INSERT INTO members(guild,user,wrong) VALUES(?,?,1) ON CONFLICT DO "
+                        "UPDATE SET wrong=wrong+1", gid, uid)
+        await self._set(gid, count=0, last_user=None, last_msg=None)
         return Outcome("ruined", 0, g["count"], reason=reason)

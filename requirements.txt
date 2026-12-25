@@ -1,4 +1,5 @@
 discord.py==2.*
+asqlite==2.*
 pytest
 pytest-asyncio
 ruff

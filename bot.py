@@ -108,7 +108,7 @@ class CountingBot(commands.Bot):
         if message.content.lower().startswith(PREFIX.lower()):
             await self.process_commands(message)
         elif (message.type in (discord.MessageType.default, discord.MessageType.reply)
-              and self.game.guild(message.guild.id)["channel"] == message.channel.id):
+              and self.game.settings(message.guild.id).channel == message.channel.id):
             await self.count(message, message.guild)
 
     async def evaluate(self, message: discord.Message, job: tuple[str, str]) -> Result | Exception:
@@ -123,19 +123,19 @@ class CountingBot(commands.Bot):
 
     async def count(self, message: discord.Message, guild: discord.Guild) -> None:
         gid, uid = guild.id, message.author.id
-        g = self.game.guild(gid)
-        job = parse_code(message.content) if g["code"] else None
+        settings = self.game.settings(gid)
+        job = parse_code(message.content) if settings.code else None
         # Programs start at once, but the FIFO lock settles results in message order.
-        # Nothing may be awaited between here and acquiring the lock.
+        # Nothing may be awaited before acquiring the lock, here or in on_message.
         task = asyncio.create_task(self.evaluate(message, job)) if job else None
         async with self.locks.setdefault(gid, asyncio.Lock()):
             result = await task if task else None
-            if self.game.guild(gid)["channel"] != message.channel.id:
+            if self.game.settings(gid).channel != message.channel.id:
                 return
             outcome = number = None
             if not isinstance(result, Exception):
-                number = output_number(result) if result else parse_number(message.content, bool(g["maths"]))
-                outcome = self.game.play(gid, uid, number, message.id)
+                number = output_number(result) if result else parse_number(message.content, settings.maths)
+                outcome = await self.game.play(gid, uid, number, message.id)
         if task:
             await self.unreact(message, "\N{HOURGLASS WITH FLOWING SAND}")
         if outcome and not isinstance(result, Exception):
@@ -191,9 +191,8 @@ class CountingBot(commands.Bot):
         """The last number was deleted or edited: tell people where the count stands."""
         if guild_id is None:
             return
-        g = self.game.guild(guild_id)
-        if g["last_msg"] == message_id and g["channel"] == channel_id:
-            self.game.set(guild_id, last_msg=None)
+        g = await self.game.forget(guild_id, channel_id, message_id)
+        if g:
             channel = self.get_channel(channel_id)
             if isinstance(channel, discord.abc.Messageable):
                 try:
@@ -212,7 +211,7 @@ class CountingBot(commands.Bot):
     # ---- fail role ----
 
     async def give_failrole(self, message: discord.Message, guild: discord.Guild) -> None:
-        g = self.game.guild(guild.id)
+        g = await self.game.guild(guild.id)
         role = guild.get_role(g["failrole"]) if g["failrole"] else None
         if not role or not isinstance(message.author, discord.Member):
             return
@@ -223,12 +222,11 @@ class CountingBot(commands.Bot):
             await self.say(message, "I couldn't give the fail role. I need Manage Roles and a role above it.")
             return
         if g["failrole_secs"]:
-            self.game.db.execute("INSERT OR REPLACE INTO failroles VALUES(?,?,?,?)", (
-                guild.id, message.author.id, role.id, int(time.time()) + g["failrole_secs"]))
+            await self.game.add_failrole(guild.id, message.author.id, role.id, int(time.time()) + g["failrole_secs"])
 
     @tasks.loop(seconds=20)
     async def expire_failroles(self) -> None:
-        for r in self.game.q("SELECT * FROM failroles WHERE expires<=?", int(time.time())):
+        for r in await self.game.q("SELECT * FROM failroles WHERE expires<=?", int(time.time())):
             guild = self.get_guild(r["guild"])
             if guild is None or guild.unavailable:
                 continue
@@ -238,8 +236,7 @@ class CountingBot(commands.Bot):
                 log.warning("fail role removal: %s", e)
             except (discord.HTTPException, OSError):
                 continue  # temporary: retry next time
-            self.game.db.execute("DELETE FROM failroles WHERE guild=? AND user=? AND role=?",
-                                 (r["guild"], r["user"], r["role"]))
+            await self.game.remove_failrole(r["guild"], r["user"], r["role"])
 
     @expire_failroles.before_loop
     async def _wait(self) -> None:
@@ -300,7 +297,7 @@ class Commands(commands.Cog):
     async def board(self, ctx: Ctx, title: str, sql: str, args: tuple[object, ...], page: int,
                     line: Callable[[sqlite3.Row], str]) -> None:
         page = max(1, min(page, 10**6))
-        rows = self.game.q(sql + " LIMIT 10 OFFSET ?", *args, (page - 1) * 10)
+        rows = await self.game.q(sql + " LIMIT 10 OFFSET ?", *args, (page - 1) * 10)
         text = "\n".join(f"**{i}.** {line(r)}" for i, r in enumerate(rows, (page - 1) * 10 + 1))
         await ctx.send(embed=discord.Embed(title=f"{title}, page {page}", description=text or "Nothing here yet."))
 
@@ -361,8 +358,8 @@ class Commands(commands.Cog):
     @command("A user's stats")
     async def user(self, ctx: Ctx, user: discord.User | None = None) -> None:
         who = user or ctx.author
-        s = self.game.q("SELECT coalesce(sum(correct),0) c, coalesce(sum(wrong),0) w, coalesce(max(best),0) b "
-                        "FROM members WHERE user=?", who.id)[0]
+        s = (await self.game.q("SELECT coalesce(sum(correct),0) c, coalesce(sum(wrong),0) w, coalesce(max(best),0) b "
+                        "FROM members WHERE user=?", who.id))[0]
         rate = f"{100 * s['c'] / (s['c'] + s['w']):.2f}%" if s["c"] + s["w"] else "n/a"
         e = discord.Embed(title=who.display_name)
         for k, v in (("Score", s["c"] - s["w"]), ("Right", s["c"]), ("Wrong", s["w"]), ("Accuracy", rate),
@@ -372,7 +369,7 @@ class Commands(commands.Cog):
 
     @command("This server's stats")
     async def server(self, ctx: Ctx) -> None:
-        g = self.game.guild(guild_of(ctx).id)
+        g = await self.game.guild(guild_of(ctx).id)
         e = discord.Embed(title=guild_of(ctx).name)
         for k, v in (("Current number", g["count"]), ("Last counted by", f"<@{g['last_user']}>" if g["last_user"] else "nobody"),
                      ("High score", f"{g['high']}" + (f" (<t:{g['high_at']}:R>)" if g["high_at"] else "")),
@@ -384,32 +381,33 @@ class Commands(commands.Cog):
 
     @command("Bot statistics")
     async def stats(self, ctx: Ctx) -> None:
-        total = self.game.q("SELECT coalesce(sum(total),0) t FROM guilds")[0]["t"]
+        total = (await self.game.q("SELECT coalesce(sum(total),0) t FROM guilds"))[0]["t"]
         await ctx.send(f"{len(self.bot.guilds)} servers, {total} numbers counted, {self.bot.sandbox.total} VMs run since "
                        f"startup, {self.bot.latency * 1000:.0f} ms latency")
 
     @command("Count in this channel")
     @admin
     async def channel(self, ctx: Ctx) -> None:
-        self.game.set(guild_of(ctx).id, channel=ctx.channel.id)
-        await ctx.send(f"Counting happens here now. The next number is **{self.game.guild(guild_of(ctx).id)['count'] + 1}**.")
+        await self.game.set(guild_of(ctx).id, channel=ctx.channel.id)
+        g = await self.game.guild(guild_of(ctx).id)
+        await ctx.send(f"Counting happens here now. The next number is **{g['count'] + 1}**.")
 
     @command("Turn counting with maths off (on = disabled)")
     @admin
     async def disablemaths(self, ctx: Ctx, disabled: bool = True) -> None:
-        self.game.set(guild_of(ctx).id, maths=not disabled)
+        await self.game.set(guild_of(ctx).id, maths=not disabled)
         await ctx.send(f"Counting with maths is **{'off' if disabled else 'on'}**.")
 
     @command("Turn counting with code off (on = disabled)")
     @admin
     async def disablecode(self, ctx: Ctx, disabled: bool = True) -> None:
-        self.game.set(guild_of(ctx).id, code=not disabled)
+        await self.game.set(guild_of(ctx).id, code=not disabled)
         await ctx.send(f"Counting with code is **{'off' if disabled else 'on'}**.")
 
     @command("Make every non-number message ruin the count")
     @admin
     async def numbersonly(self, ctx: Ctx, enabled: bool = True) -> None:
-        self.game.set(guild_of(ctx).id, numbersonly=enabled)
+        await self.game.set(guild_of(ctx).id, numbersonly=enabled)
         await ctx.send(f"Numbers-only mode is **{'on' if enabled else 'off'}**.")
 
     @command("Role for people who ruin the count; leave empty to disable")
@@ -423,7 +421,7 @@ class Commands(commands.Cog):
             secs = int(m[1]) * UNITS[m[2]]
         if role and (role.is_default() or role.managed or role >= guild_of(ctx).me.top_role):
             raise commands.BadArgument("I can't assign that role. Pick a normal role below my own.")
-        self.game.set(guild_of(ctx).id, failrole=role.id if role else None, failrole_secs=secs)
+        await self.game.set(guild_of(ctx).id, failrole=role.id if role else None, failrole_secs=secs)
         await ctx.send(f"Fail role set to {role.mention}{f' for {timeout}' if secs else ''}." if role else "Fail role disabled.")
 
 
@@ -434,7 +432,7 @@ async def main() -> None:
         raise SystemExit("Set DISCORD_TOKEN in .env")
     sandbox = Sandbox()
     await sandbox.start()
-    async with CountingBot(Game(os.environ.get("DB", "counting.db")), sandbox) as bot:
+    async with Game.open(os.environ.get("DB", "counting.db")) as game, CountingBot(game, sandbox) as bot:
         await bot.start(token)
 
 

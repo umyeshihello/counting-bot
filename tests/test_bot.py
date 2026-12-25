@@ -2,6 +2,8 @@
 import asyncio
 import itertools
 import math
+from collections.abc import AsyncIterator
+from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -11,7 +13,7 @@ import pytest
 
 import maths
 from bot import Commands, CountingBot, describe
-from game import Game, Outcome, output_number, parse_code, parse_number
+from game import Game, Outcome, Settings, output_number, parse_code, parse_number
 from sandbox import Result, Sandbox, SandboxError
 
 ids = itertools.count(1000)
@@ -80,21 +82,57 @@ def test_output(out: str, exit: int, to: bool, want: int | None) -> None:
 
 
 @pytest.fixture
-def game() -> Game:
-    return Game(":memory:")
+async def game() -> AsyncIterator[Game]:
+    async with Game.open(":memory:") as g:
+        yield g
 
 
-def test_rules(game: Game) -> None:
-    def p(u: int, n: int | None) -> Outcome:
-        return game.play(1, u, n, 0)
+async def test_rules(game: Game) -> None:
+    async def p(u: int, n: int | None) -> Outcome:
+        return await game.play(1, u, n, 0)
 
-    assert p(1, 5).kind == "zero" and p(1, None).kind == "ignored"
-    assert [p(1, 1).kind, p(2, 2).kind, p(1, 3).kind] == ["ok"] * 3
-    o = p(1, 4)
+    assert (await p(1, 5)).kind == "zero" and (await p(1, None)).kind == "ignored"
+    assert [(await p(1, 1)).kind, (await p(2, 2)).kind, (await p(1, 3)).kind] == ["ok"] * 3
+    o = await p(1, 4)
     assert (o.kind, o.was) == ("ruined", 3) and "in a row" in o.reason
-    assert not p(1, 1).record and p(2, 7).kind == "ruined"
-    g = game.guild(1)
+    assert not (await p(1, 1)).record and (await p(2, 7)).kind == "ruined"
+    g = await game.guild(1)
     assert (g["count"], g["high"], g["total"]) == (0, 3, 4)
+
+
+async def test_restart_keeps_everything(tmp_path: Path) -> None:
+    path = str(tmp_path / "x.db")
+    async with Game.open(path) as g:
+        await g.set(1, channel=10, maths=0)
+        await g.play(1, 5, 1, 99)
+        assert g.settings(2) == Settings()
+    async with Game.open(path) as g:
+        row = await g.guild(1)
+        assert g.settings(1) == Settings(10, False, True) and (row["count"], row["last_user"]) == (1, 5)
+        assert await g.forget(1, 10, 98) is None and await g.forget(1, 11, 99) is None
+        found = await asyncio.gather(*[g.forget(1, 10, 99) for _ in range(5)])
+        assert sum(r is not None for r in found) == 1
+
+
+async def test_transactions_do_not_mix(game: Game) -> None:
+    """Interleaved servers, settings and reads, all on the one connection."""
+    async def server(gid: int) -> None:
+        for n in range(1, 31):
+            assert (await game.play(gid, n % 2, n, n)).kind == "ok"
+            await game.set(gid, high_at=n)
+            assert (await game.guild(gid))["count"] == n
+    await asyncio.gather(*[server(gid) for gid in range(1, 9)])
+    assert [r["count"] for r in await game.q("SELECT count FROM guilds")] == [30] * 8
+
+
+async def test_failed_play_rolls_back(game: Game, monkeypatch: pytest.MonkeyPatch) -> None:
+    await game.play(1, 1, 1, 0)
+    with monkeypatch.context() as m:
+        m.setattr(game, "_set", AsyncMock(side_effect=RuntimeError))
+        with pytest.raises(RuntimeError):
+            await game.play(1, 2, 5, 0)  # fails after the member's mistake was written
+    assert (await game.q("SELECT sum(wrong) w FROM members"))[0]["w"] == 0
+    assert (await game.play(1, 2, 2, 0)).kind == "ok"
 
 
 class FakeVM(Sandbox):
@@ -125,7 +163,7 @@ async def bot(game: Game) -> FakeBot:
     fake.http.send_message = AsyncMock(side_effect=lambda _c, params: b.sent.append(str(params.payload)))
     fake.http.send_typing = AsyncMock()
     fake._connection.create_message = MagicMock()
-    game.set(1, channel=10)
+    await game.set(1, channel=10)
     return b
 
 
@@ -157,9 +195,16 @@ def said(m: MagicMock) -> str:
 async def test_slow_code_settles_in_message_order(bot: FakeBot, game: Game) -> None:
     a, b, c = msg(bot, 1, "py: 0.3|1"), msg(bot, 2, "$ 0.01|2"), msg(bot, 3, "3")
     await asyncio.gather(*[bot.on_message(m) for m in (a, b, c)])
-    g = game.guild(1)
+    g = await game.guild(1)
     assert (g["count"], g["last_user"]) == (3, 3)
     assert "**1**" in said(a) and "**2**" in said(b) and said(c) == ""
+
+
+async def test_a_burst_is_counted_in_order(bot: FakeBot, game: Game) -> None:
+    texts = [f"py: 0.0{n % 5}|{n}" if n % 3 == 0 else f"{n}-1+1" if n % 3 == 1 else str(n) for n in range(1, 61)]
+    await asyncio.gather(*[bot.on_message(msg(bot, n, text)) for n, text in enumerate(texts, 1)])
+    g = await game.guild(1)
+    assert (g["count"], g["total"], g["last_user"]) == (60, 60, 60)
 
 
 async def test_vm_failure_and_bad_output_never_ruin(bot: FakeBot, game: Game) -> None:
@@ -167,26 +212,26 @@ async def test_vm_failure_and_bad_output_never_ruin(bot: FakeBot, game: Game) ->
     for text in ("py: 0|boom", "py: 0|hello"):
         m = msg(bot, 2, text)
         await bot.on_message(m)
-        assert "ot counted" in said(m) and game.guild(1)["count"] == 1
-    game.set(1, numbersonly=1)
+        assert "ot counted" in said(m) and (await game.guild(1))["count"] == 1
+    await game.set(1, numbersonly=1)
     await bot.on_message(msg(bot, 2, "py: 0|boom"))
-    assert game.guild(1)["count"] == 1
+    assert (await game.guild(1))["count"] == 1
     m = msg(bot, 2, "py: 0|7")
     await bot.on_message(m)
-    assert "RUINED" in said(m) and "**7**" in said(m) and game.guild(1)["count"] == 0
+    assert "RUINED" in said(m) and "**7**" in said(m) and (await game.guild(1))["count"] == 0
 
 
 async def test_one_program_per_user(bot: FakeBot, game: Game) -> None:
     a, b = msg(bot, 1, "py: 0.2|1"), msg(bot, 1, "py: 0|2")
     await asyncio.gather(bot.on_message(a), bot.on_message(b))
-    assert "already" in said(b) and game.guild(1)["count"] == 1 and not bot.running
+    assert "already" in said(b) and (await game.guild(1))["count"] == 1 and not bot.running
 
 
 async def test_other_channels_and_disabled_code(bot: FakeBot, game: Game) -> None:
     await bot.on_message(msg(bot, 1, "1", channel=11))
-    game.set(1, code=0)
+    await game.set(1, code=0)
     await bot.on_message(msg(bot, 1, "py: 0|1"))
-    assert game.guild(1)["count"] == 0
+    assert (await game.guild(1))["count"] == 0
 
 
 async def test_every_command(bot: FakeBot, game: Game) -> None:
@@ -197,23 +242,23 @@ async def test_every_command(bot: FakeBot, game: Game) -> None:
         m = msg(bot, 1, "C!" + text)
         reply = await command(bot, m)
         assert want in reply, (text, reply)
-    assert game.guild(1)["count"] == 1
+    assert (await game.guild(1))["count"] == 1
 
 
 async def test_admin_commands(bot: FakeBot, game: Game) -> None:
     for text in ("channel", "disablemaths on", "disablecode on", "numbersonly on", "failrole"):
         m = msg(bot, 1, "c!" + text, channel=77)
         assert "permission" in await command(bot, m), text
-    g = game.guild(1)
+    g = await game.guild(1)
     assert (g["channel"], g["maths"], g["code"], g["numbersonly"]) == (10, 1, 1, 0)
     for text in ("channel", "disablemaths on", "disablecode on", "numbersonly on", "failrole"):
         await command(bot, msg(bot, 1, "c!" + text, admin=True, channel=77))
-    g = game.guild(1)
+    g = await game.guild(1)
     assert (g["channel"], g["maths"], g["code"], g["numbersonly"]) == (77, 0, 0, 1)
 
 
 async def test_failrole_and_delete_notice(bot: FakeBot, game: Game, monkeypatch: pytest.MonkeyPatch) -> None:
-    game.set(1, failrole=5, failrole_secs=60)
+    await game.set(1, failrole=5, failrole_secs=60)
     one = msg(bot, 1, "1")
     await bot.on_message(one)
     ch = MagicMock(spec=discord.TextChannel, send=AsyncMock())
@@ -226,7 +271,7 @@ async def test_failrole_and_delete_notice(bot: FakeBot, game: Game, monkeypatch:
     m.guild.get_role.return_value = NS(id=5)
     await bot.on_message(m)
     m.author.add_roles.assert_awaited_once()
-    assert len(game.q("SELECT * FROM failroles")) == 1
+    assert len(await game.q("SELECT * FROM failroles")) == 1
 
 
 async def test_slash_definitions_are_valid(bot: FakeBot) -> None:
