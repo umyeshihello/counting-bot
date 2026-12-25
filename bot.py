@@ -5,7 +5,7 @@ import discord
 from discord.ext import commands, tasks
 
 import maths
-from game import CLAIM_EVERY, Game, output_number, parse_code, parse_number
+from game import Game, output_number, parse_code, parse_number
 from sandbox import Sandbox, SandboxError
 
 log = logging.getLogger("counting")
@@ -15,7 +15,7 @@ DURATION = re.compile(r"([0-9]{1,5})([smhd])")
 UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 HELP = """**Count up from 1, one number per message. Nobody may go twice in a row.**
-A mistake costs a save (yours first, then the server's). With no saves, the count resets.
+A mistake resets the count to 0.
 
 **Ways to count**
 `7` or maths: `3!+1`, `sqrt(49)`, `fib(6)-1` (functions are listed in the README)
@@ -26,7 +26,6 @@ Code must print just the number and exit 0. Each run gets a new VM: 1 core, 500 
 **Commands** (`{p}` or `/`)
 `calc` `py` `bash` `user` `server` `stats`
 `cs` current scores, `lb` high scores, `tlb` total scores, `ulb` users, `slb` users here
-`claim` half a save every 12 h, `donatesave`, `transfersave @user`
 
 **Admin**
 `channel` `disablemaths on/off` `disablecode on/off` `numbersonly on/off`
@@ -35,10 +34,6 @@ Code must print just the number and exit 0. Each run gets a new VM: 1 core, 500 
 
 class Busy(Exception):
     pass
-
-
-def tenths(n):
-    return f"{n / 10:g}"
 
 
 def block(text, limit):
@@ -150,10 +145,6 @@ class CountingBot(commands.Bot):
         elif o.kind == "zero":
             await self.react(message, "\N{WARNING SIGN}\ufe0f")
             await self.say(message, f"{o.reason}. The next number is **1**. No stats changed, since the count is 0.{extra}")
-        elif o.kind in ("saved", "guild_saved"):
-            whose = "your saves" if o.kind == "saved" else "the server's saves"
-            await self.react(message, "\N{WARNING SIGN}\ufe0f")
-            await self.say(message, f"{me} {o.reason}! Used 1 of {whose}, **{tenths(o.saves)}** left. The next number is **{o.count + 1}**.{extra}")
         else:
             await self.react(message, "\N{CROSS MARK}")
             await self.say(message, f"{me} RUINED IT AT **{o.was}**!! {o.reason}. The next number is **1**.{extra}")
@@ -343,7 +334,7 @@ class Commands(commands.Cog):
         rate = f"{100 * s['c'] / (s['c'] + s['w']):.2f}%" if s["c"] + s["w"] else "n/a"
         e = discord.Embed(title=user.display_name)
         for k, v in (("Score", s["c"] - s["w"]), ("Right", s["c"]), ("Wrong", s["w"]), ("Accuracy", rate),
-                     ("Highest number", s["b"]), ("Saves", tenths(self.game.user(user.id)["saves"]) + "/3")):
+                     ("Highest number", s["b"])):
             e.add_field(name=k, value=str(v))
         await ctx.send(embed=e)
 
@@ -354,7 +345,7 @@ class Commands(commands.Cog):
         e = discord.Embed(title=ctx.guild.name)
         for k, v in (("Current number", g["count"]), ("Last counted by", f"<@{g['last_user']}>" if g["last_user"] else "nobody"),
                      ("High score", f"{g['high']}" + (f" (<t:{g['high_at']}:R>)" if g["high_at"] else "")),
-                     ("Total counted", g["total"]), ("Saves", tenths(g["saves"]) + "/2"),
+                     ("Total counted", g["total"]),
                      ("Channel", f"<#{g['channel']}>" if g["channel"] else "not set"),
                      ("Maths", onoff(g["maths"])), ("Code", onoff(g["code"])), ("Numbers only", onoff(g["numbersonly"]))):
             e.add_field(name=k, value=str(v))
@@ -365,27 +356,6 @@ class Commands(commands.Cog):
         total = self.game.q("SELECT coalesce(sum(total),0) t FROM guilds")[0]["t"]
         await ctx.send(f"{len(self.bot.guilds)} servers, {total} numbers counted, {self.bot.sandbox.total} VMs run since "
                        f"startup, {self.bot.latency * 1000:.0f} ms latency")
-
-    @commands.hybrid_command(aliases=["vote"], description="Claim half a save every 12 hours")
-    async def claim(self, ctx):
-        ok, saves, wait = self.game.claim(ctx.author.id)
-        if ok:
-            text = f"Claimed 0.5 of a save. You have **{tenths(saves)}/3**. Next claim <t:{int(time.time()) + CLAIM_EVERY}:R>."
-        elif wait:
-            text = f"You have **{tenths(saves)}/3** saves. Next claim <t:{int(time.time()) + wait}:R>."
-        else:
-            text = "You already have the maximum of 3 saves."
-        await ctx.send(text)
-
-    @commands.hybrid_command(description="Give one of your saves to the server (adds 0.2)")
-    async def donatesave(self, ctx):
-        err = self.game.donate(ctx.guild.id, ctx.author.id)
-        await ctx.send(err or f"Donated. The server has **{tenths(self.game.guild(ctx.guild.id)['saves'])}/2** saves.")
-
-    @commands.hybrid_command(description="Send one save to a user (they receive 0.5)")
-    async def transfersave(self, ctx, user: discord.User):
-        err = "Bots can't count." if user.bot else self.game.transfer(ctx.author.id, user.id)
-        await ctx.send(err or f"Sent. {user.mention} has **{tenths(self.game.user(user.id)['saves'])}/3** saves.")
 
     @commands.hybrid_command(description="Count in this channel")
     @admin()

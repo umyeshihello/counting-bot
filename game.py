@@ -1,25 +1,19 @@
-"""Counting rules and storage. Saves are stored in tenths."""
+"""Counting rules and storage."""
 import re, sqlite3, time
 from dataclasses import dataclass
 
 import maths
 
-SAVE, USER_CAP, GUILD_CAP = 10, 30, 20
-DONATE_GAIN, TRANSFER_GAIN = 2, 5
-CLAIM_GAIN, CLAIM_EVERY = 5, 12 * 3600
-
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS guilds(
   id INTEGER PRIMARY KEY, channel INTEGER, count INTEGER NOT NULL DEFAULT 0,
   high INTEGER NOT NULL DEFAULT 0, high_at INTEGER, total INTEGER NOT NULL DEFAULT 0,
-  last_user INTEGER, last_msg INTEGER, saves INTEGER NOT NULL DEFAULT 0,
+  last_user INTEGER, last_msg INTEGER,
   maths INTEGER NOT NULL DEFAULT 1, code INTEGER NOT NULL DEFAULT 1,
   numbersonly INTEGER NOT NULL DEFAULT 0, failrole INTEGER, failrole_secs INTEGER);
 CREATE TABLE IF NOT EXISTS members(
   guild INTEGER, user INTEGER, correct INTEGER NOT NULL DEFAULT 0,
   wrong INTEGER NOT NULL DEFAULT 0, best INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(guild, user));
-CREATE TABLE IF NOT EXISTS users(
-  id INTEGER PRIMARY KEY, saves INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS failroles(
   guild INTEGER, user INTEGER, role INTEGER, expires INTEGER, PRIMARY KEY(guild, user, role));
 """
@@ -68,12 +62,11 @@ def output_number(result):
 
 @dataclass
 class Outcome:
-    kind: str  # ignored, ok, zero, saved, guild_saved, ruined
+    kind: str  # ignored, ok, zero, ruined
     count: int = 0  # the count after this message
     was: int = 0
     record: bool = False
     reason: str = ""
-    saves: int = 0
 
 
 class Game:
@@ -94,10 +87,6 @@ class Game:
         self.guild(gid)
         cols = ",".join(f"{k}=?" for k in fields)  # names come from our own keyword arguments
         self.db.execute(f"UPDATE guilds SET {cols} WHERE id=?", (*fields.values(), gid))
-
-    def user(self, uid):
-        self.db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (uid,))
-        return self.q("SELECT * FROM users WHERE id=?", uid)[0]
 
     def play(self, gid, uid, number, msg_id):
         """Apply one message. number=None means it was not a number."""
@@ -129,50 +118,5 @@ class Game:
             return Outcome("zero", reason=reason)
         self.db.execute("INSERT INTO members(guild,user,wrong) VALUES(?,?,1) ON CONFLICT DO "
                         "UPDATE SET wrong=wrong+1", (gid, uid))
-        mine = self.user(uid)["saves"]
-        if mine >= SAVE:
-            self.db.execute("UPDATE users SET saves=saves-? WHERE id=?", (SAVE, uid))
-            return Outcome("saved", g["count"], g["count"], reason=reason, saves=mine - SAVE)
-        if g["saves"] >= SAVE:
-            self.set(gid, saves=g["saves"] - SAVE)
-            return Outcome("guild_saved", g["count"], g["count"], reason=reason, saves=g["saves"] - SAVE)
         self.set(gid, count=0, last_user=None, last_msg=None)
         return Outcome("ruined", 0, g["count"], reason=reason)
-
-    def claim(self, uid, now=None):
-        """(granted, saves, seconds until the next claim)"""
-        now, u = int(now or time.time()), self.user(uid)
-        wait = u["claimed"] + CLAIM_EVERY - now
-        if wait > 0:
-            return False, u["saves"], wait
-        if u["saves"] >= USER_CAP:
-            return False, u["saves"], 0
-        saves = min(USER_CAP, u["saves"] + CLAIM_GAIN)
-        self.db.execute("UPDATE users SET saves=?, claimed=? WHERE id=?", (saves, now, uid))
-        return True, saves, CLAIM_EVERY
-
-    def donate(self, gid, uid):
-        """Error text, or None on success."""
-        if self.user(uid)["saves"] < SAVE:
-            return "You need at least one full save."
-        saves = self.guild(gid)["saves"]
-        if saves >= GUILD_CAP:
-            return "This server already has the maximum number of saves."
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            self.db.execute("UPDATE users SET saves=saves-? WHERE id=?", (SAVE, uid))
-            self.set(gid, saves=min(GUILD_CAP, saves + DONATE_GAIN))
-
-    def transfer(self, uid, to):
-        if uid == to:
-            return "You can't transfer a save to yourself."
-        if self.user(uid)["saves"] < SAVE:
-            return "You need at least one full save."
-        theirs = self.user(to)["saves"]
-        if theirs >= USER_CAP:
-            return "They already have the maximum number of saves."
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            self.db.execute("UPDATE users SET saves=saves-? WHERE id=?", (SAVE, uid))
-            self.db.execute("UPDATE users SET saves=? WHERE id=?",
-                            (min(USER_CAP, theirs + TRANSFER_GAIN), to))

@@ -86,28 +86,6 @@ def test_rules(game):
     assert (g["count"], g["high"], g["total"]) == (0, 3, 4)
 
 
-def test_saves(game):
-    game.user(1)
-    game.db.execute("UPDATE users SET saves=10")
-    game.set(1, saves=10)
-    game.play(1, 1, 1, 0)
-    assert game.play(1, 1, 2, 0).kind == "saved"
-    assert game.play(1, 1, 2, 0).kind == "guild_saved"
-    assert game.play(1, 2, 2, 0).count == 2
-    assert game.play(1, 2, 9, 0).kind == "ruined"
-
-
-def test_claim_donate_transfer(game):
-    assert game.claim(1, 100000)[:2] == (True, 5) and not game.claim(1, 100001)[0]
-    assert game.donate(1, 1) and game.transfer(1, 2)
-    game.claim(1, 200000)
-    assert game.donate(1, 1) is None and game.guild(1)["saves"] == 2 and game.user(1)["saves"] == 0
-    game.db.execute("UPDATE users SET saves=30")
-    assert game.transfer(1, 1) and game.transfer(1, 2) is None
-    assert game.user(1)["saves"] == 20 and game.user(2)["saves"] == 5
-    assert game.claim(3, 1e6)[0]
-
-
 class FakeVM:
     total = 0
 
@@ -197,8 +175,7 @@ async def test_every_command(bot, game):
     await bot.on_message(msg(bot, 1, "1"))
     for text, want in {"help": "15 s", "calc 2^10": "1024", "calc 1/0": "Can't", "py 0|hey": "hey", "bash ```sh\n0|yo\n```": "yo",
                        "cs": "Current", "lb": "High", "tlb": "Total", "ulb": "<@1>", "slb 1": "<@1>", "user": "100.00%",
-                       "server": "High score", "stats": "VMs", "claim": "Claimed", "vote": "Next claim",
-                       "donatesave": "full save", "py 0|boom": "VM couldn't"}.items():
+                       "server": "High score", "stats": "VMs", "py 0|boom": "VM couldn't"}.items():
         m = msg(bot, 1, "C!" + text)
         reply = await command(bot, m)
         assert want in reply, (text, reply)
@@ -235,7 +212,7 @@ async def test_failrole_and_delete_notice(bot, game):
 
 async def test_slash_definitions_are_valid(bot):
     cmds = [c.to_dict(bot.tree) for c in bot.tree.get_commands()]
-    assert len(cmds) == 20 and all(len(c["description"]) <= 100 for c in cmds)
+    assert len(cmds) == 17 and all(len(c["description"]) <= 100 for c in cmds)
 
 
 def test_output_cannot_escape_the_block():
