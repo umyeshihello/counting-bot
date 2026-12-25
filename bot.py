@@ -18,7 +18,7 @@ HELP = """**Count up from 1, one number per message. Nobody may go twice in a ro
 A mistake costs a save (yours first, then the server's). With no saves, the count resets.
 
 **Ways to count**
-`7` or maths: `3!+1`, `sqrt(49)`, `2^3-1`
+`7` or maths: `3!+1`, `sqrt(49)`, `fib(6)-1` (functions are listed in the README)
 One-liners: `py: print(3+4)`, `$ echo $((3+4))`
 A whole message that is a \\`\\`\\`py or \\`\\`\\`bash block
 Code must print just the number and exit 0. Each run gets a new VM: 1 core, 500 MB, 15 s, internet.

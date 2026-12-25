@@ -1,9 +1,9 @@
 """Rules, parsing and the Discord layer with a fake sandbox and fake messages."""
-import asyncio, itertools
+import asyncio, itertools, math
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock
 
-import discord, pytest
+import discord, maths, pytest
 from game import Game, output_number, parse_code, parse_number
 from bot import Commands, CountingBot, describe
 from sandbox import Result, SandboxError
@@ -21,6 +21,33 @@ ids = itertools.count(1000)
 ])
 def test_numbers(text, value):
     assert parse_number(text) == value
+
+
+@pytest.mark.parametrize("text,want", [
+    ("abs(-3)", 3), ("acos(0.5)", math.acos(.5)), ("acosh(2)", math.acosh(2)), ("asin(0.5)", math.asin(.5)),
+    ("asinh(2)", math.asinh(2)), ("atan(2)", math.atan(2)), ("atan2(1,-2)", math.atan2(1, -2)), ("atanh(0.5)", math.atanh(.5)),
+    ("cbrt(27)", 3), ("cbrt(-8)", -2), ("cbrt(2)", 2 ** (1 / 3)), ("cbrt((10^40+1)^3)", 10**40 + 1), ("ceil(2.1)", 3),
+    ("cos(2)", math.cos(2)), ("cosh(2)", math.cosh(2)), ("exp(2)", math.exp(2)), ("expm1(2)", math.expm1(2)),
+    ("fact(5)", 120), ("fib(0)", 0), ("fib(1)", 1), ("fib(10)", 55), ("fib(100)", 354224848179261915075),
+    ("floor(-2.1)", -3), ("gamma(5)", 24), ("gamma(0.5)", math.sqrt(math.pi)), ("gcd(12,18)", 6), ("hypot(3,4)", 5),
+    ("hypot(1,1)", math.sqrt(2)), ("lcm(4,6)", 12), ("lgamma(10.5)", math.lgamma(10.5)), ("ln(e)", 1), ("ln(10)", math.log(10)),
+    ("log(100)", 2), *[(f"log{n}({n}^7)", 7) for n in range(2, 11)], ("log7(5)", math.log(5, 7)), ("log2(2^5000)", 5000),
+    ("log1p(2)", math.log1p(2)), ("radians(90)", math.pi / 2), ("round(2.5)", 3), ("round(-2.5)", -3), ("round(2.4)", 2),
+    ("sign(-9)", -1), ("sign(0)", 0), ("sign(pi)", 1), ("sin(2)", math.sin(2)), ("sinh(2)", math.sinh(2)), ("sqrt(144)", 12),
+    ("tan(2)", math.tan(2)), ("tanh(0.5)", math.tanh(.5)), ("trunc(-2.9)", -2), ("7+2", 9), ("7-9", -2), ("-3", -3),
+    ("7*2", 14), ("8/2", 4), ("7%4", 3), ("2^10", 1024), ("FIB( 5 ) + log3(9)", 7),
+])
+def test_functions(text, want):
+    got = maths.evaluate(text)
+    assert got == want if isinstance(want, int) else math.isclose(got, want, rel_tol=1e-12)
+
+
+@pytest.mark.parametrize("text", ["acos(2)", "acosh(0)", "atanh(1)", "fact(-1)", "fact(1.5)", "fib(-1)", "fib(99999)", "fib(0.5)",
+    "gamma(0)", "gamma(-1)", "gamma(5000)", "exp(9999)", "ln(0)", "log5(-1)", "log1p(-1)", "gcd(1.5,2)", "lcm(1,0.5)", "7%0",
+    "hypot(3)", "sin(1,2)", "sin()", "log11(5)", "sin"])
+def test_bad_function_calls(text):
+    with pytest.raises(maths.MathError):
+        maths.evaluate(text)
 
 
 def test_maths_can_be_disabled():

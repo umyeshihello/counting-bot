@@ -22,6 +22,17 @@ Logs: `journalctl -u counting-bot -f`. Data: `counting.db`.
 - VMs can reach the public internet but not the host, LAN, tailnet or each other. Mail ports are blocked, new connections are rate limited, and upload is capped at 20 Mbit/s.
 - To add packages, edit `guest/Dockerfile`, rerun `setup.sh` and restart the bot.
 
+## Maths
+Operators: `x+y` `x-y` `-x` `x*y` `x/y` `x//y` `x%y` `x^y` (or `**`) `x!` and brackets. Constants: `pi` `e` `tau`.
+
+- Rounding: `abs` `ceil` `floor` `round` `sign` `trunc`
+- Roots, powers and logs: `sqrt` `cbrt` `hypot(x,y)` `pow(x,y)` `exp` `expm1` `ln` `log` (base 10) `log2` to `log10` `log1p`
+- Whole numbers: `fact` `fib` `gcd(x,y)` `lcm(x,y)`
+- Trigonometry, in radians: `sin` `cos` `tan` `asin` `acos` `atan` `atan2(y,x)` `radians` and `sinh` `cosh` `tanh` `asinh` `acosh` `atanh`
+- Other: `gamma` `lgamma` `min(x,y)` `max(x,y)`
+
+`round` takes halves away from zero, and `%` takes the sign of the divisor.
+
 ## Tests
 Stop the bot first, since the VM tests need its slots.
 

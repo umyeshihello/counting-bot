@@ -55,10 +55,64 @@ def sqrt(v):
     return math.sqrt(v)
 
 
-FUNCS = {"sqrt": sqrt, "abs": abs, "floor": math.floor, "ceil": math.ceil, "round": round,
-         "factorial": factorial, "sin": math.sin, "cos": math.cos, "tan": math.tan,
-         "ln": math.log, "log": math.log10, "log2": math.log2, "exp": math.exp}
-FUNCS2 = {"gcd": lambda a, b: math.gcd(integer(a), integer(b)), "min": min, "max": max, "pow": power}
+def icbrt(n):
+    """Floor of the cube root of n >= 0."""
+    lo, hi = 0, 1 << (n.bit_length() // 3 + 1)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        lo, hi = (mid, hi) if mid ** 3 <= n else (lo, mid - 1)
+    return lo
+
+
+def cbrt(v):
+    if isinstance(v, Fraction):
+        r = Fraction(icbrt(abs(v.numerator)), icbrt(v.denominator))
+        if r ** 3 == abs(v):
+            return r if v >= 0 else -r
+    return math.cbrt(v)
+
+
+def log(base):
+    def f(v):
+        try:
+            return math.log(v, base) if base != 2 else math.log2(v)
+        except OverflowError:  # too big for a float, but its parts are not too big for log
+            return (math.log(v.numerator) - math.log(v.denominator)) / math.log(base)
+    return f
+
+
+def fib(v):
+    n = integer(v)
+    if not 0 <= n <= 14000:
+        raise MathError("fib out of range")
+    a, b = 0, 1
+    for _ in range(n):
+        a, b = b, a + b
+    return a
+
+
+def gamma(v):
+    if isinstance(v, Fraction) and v.denominator == 1 and v > 0:
+        return factorial(v - 1)
+    return math.gamma(v)
+
+
+def round_half_up(v):
+    """Halves round away from zero, unlike Python's round()."""
+    n = math.floor(abs(Fraction(v)) + Fraction(1, 2))
+    return n if v >= 0 else -n
+
+
+FUNCS = {name: getattr(math, name) for name in (
+    "acos acosh asin asinh atan atanh ceil cos cosh exp expm1 floor lgamma log1p radians "
+    "sin sinh tan tanh trunc").split()}
+FUNCS |= {f"log{n}": log(n) for n in range(2, 11)}
+FUNCS |= {"abs": abs, "cbrt": cbrt, "fact": factorial, "factorial": factorial, "fib": fib, "gamma": gamma,
+          "ln": log(math.e), "log": log(10), "round": round_half_up, "sign": lambda v: (v > 0) - (v < 0),
+          "sqrt": sqrt}
+FUNCS2 = {"atan2": math.atan2, "gcd": lambda a, b: math.gcd(integer(a), integer(b)),
+          "hypot": lambda a, b: sqrt(norm(norm(a * a) + norm(b * b))),
+          "lcm": lambda a, b: math.lcm(integer(a), integer(b)), "max": max, "min": min, "pow": power}
 CONSTS = {"pi": math.pi, "e": math.e, "tau": math.tau}
 
 
