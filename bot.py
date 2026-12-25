@@ -29,7 +29,9 @@ A mistake resets the count to 0.
 `7` or maths: `3!+1`, `sqrt(49)`, `fib(6)-1` (functions are listed in the README)
 One-liners: `py: print(3+4)`, `$ echo $((3+4))`
 A whole message that is a \\`\\`\\`py or \\`\\`\\`bash block
-Code must print just a number or maths, like `log10(100)`, and exit 0. Each run gets a new VM: 1 core, 500 MB, 15 s, internet.
+Code must print just a number or maths, like `log10(100)`, and exit 0.
+\N{WARNING SIGN}\ufe0f means it wasn't counted. See its output with `{p}py` or `{p}bash`.
+Each run gets a new VM: 1 core, 500 MB, 15 s, internet.
 
 **Commands** (`{p}` or `/`)
 `calc` `py` `bash` `user` `server` `stats`
@@ -143,24 +145,21 @@ class CountingBot(commands.Bot):
             return
         if isinstance(result, SandboxError):
             log.error("sandbox: %s", result)
-        why = "The VM couldn't run that." if isinstance(result, SandboxError) else str(result)
-        await self.say(message, f"\N{WARNING SIGN} {why} Your message was not counted, and the count is safe.")
+        await self.react(message, "\N{WARNING SIGN}\ufe0f")  # not counted, and the count is safe
 
     async def announce(self, message: discord.Message, guild: discord.Guild, o: Outcome,
                        result: Result | None, number: int | None) -> None:
+        """React to every outcome, but only reply to a mistake."""
         me, extra = message.author.mention, ""
         if result:
             extra = f"\nYour code's answer was **{number}**." if number is not None else "\n" + describe(result)
         if o.kind == "ignored":
             if result:
-                await self.say(message, "\N{WARNING SIGN} Not counted: code must print one whole number (or maths) and exit 0.\n"
-                               + describe(result))
+                await self.react(message, "\N{WARNING SIGN}\ufe0f")
         elif o.kind == "ok":
             await self.react(message, "\N{BALLOT BOX WITH CHECK}\ufe0f" if o.record else "\N{WHITE HEAVY CHECK MARK}")
             if o.count == 100:
                 await self.react(message, "\N{HUNDRED POINTS SYMBOL}")
-            if result:
-                await self.say(message, f"**{o.count}** ({result.run_ms} ms, VM started in {result.boot_ms} ms)")
         elif o.kind == "zero":
             await self.react(message, "\N{WARNING SIGN}\ufe0f")
             await self.say(message, f"{o.reason}. The next number is **1**. No stats changed, since the count is 0.{extra}")

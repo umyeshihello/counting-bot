@@ -102,6 +102,14 @@ async def test_rules(game: Game) -> None:
     assert (g["count"], g["high"], g["total"]) == (0, 3, 4)
 
 
+def reactions(m: MagicMock) -> list[str]:
+    """Without the hourglass, which is removed again."""
+    return [e for c in m.add_reaction.call_args_list if (e := c.args[0].rstrip("\ufe0f")) != "\N{HOURGLASS WITH FLOWING SAND}"]
+
+
+WARNING, RUINED = "\N{WARNING SIGN}", "\N{CROSS MARK}"
+
+
 async def test_restart_keeps_everything(tmp_path: Path) -> None:
     path = str(tmp_path / "x.db")
     async with Game.open(path) as g:
@@ -199,7 +207,8 @@ async def test_slow_code_settles_in_message_order(bot: FakeBot, game: Game) -> N
     await asyncio.gather(*[bot.on_message(m) for m in (a, b, c)])
     g = await game.guild(1)
     assert (g["count"], g["last_user"]) == (3, 3)
-    assert "**1**" in said(a) and "**2**" in said(b) and said(c) == ""
+    for m in (a, b, c):
+        assert said(m) == "" and reactions(m) == ["\N{BALLOT BOX WITH CHECK}"]
 
 
 async def test_a_burst_is_counted_in_order(bot: FakeBot, game: Game) -> None:
@@ -214,33 +223,33 @@ async def test_vm_failure_and_bad_output_never_ruin(bot: FakeBot, game: Game) ->
     for text in ("py: 0|boom", "py: 0|hello"):
         m = msg(bot, 2, text)
         await bot.on_message(m)
-        assert "ot counted" in said(m) and (await game.guild(1))["count"] == 1
+        assert said(m) == "" and reactions(m) == [WARNING] and (await game.guild(1))["count"] == 1
     await game.set(1, numbersonly=1)
     await bot.on_message(msg(bot, 2, "py: 0|boom"))
     assert (await game.guild(1))["count"] == 1
     m = msg(bot, 2, "py: 0|7")
     await bot.on_message(m)
-    assert "RUINED" in said(m) and "**7**" in said(m) and (await game.guild(1))["count"] == 0
+    assert "RUINED" in said(m) and "**7**" in said(m) and reactions(m) == [RUINED] and (await game.guild(1))["count"] == 0
 
 
 async def test_code_may_print_maths(bot: FakeBot, game: Game) -> None:
     await bot.on_message(msg(bot, 1, "1"))
     m = msg(bot, 2, " ```py\n0|log10(100)\n\n```")
     await bot.on_message(m)
-    assert "**2**" in said(m)
+    assert said(m) == "" and (await game.guild(1))["count"] == 2
     m = msg(bot, 1, "```bash\n0|sqrt(9)\n```")
     await bot.on_message(m)
-    assert "**3**" in said(m)
+    assert said(m) == "" and (await game.guild(1))["count"] == 3
     await game.set(1, maths=0)
     m = msg(bot, 2, "```py\n0|log10(10000)\n```")
     await bot.on_message(m)
-    assert "Not counted" in said(m) and (await game.guild(1))["count"] == 3
+    assert reactions(m) == [WARNING] and (await game.guild(1))["count"] == 3
 
 
 async def test_one_program_per_user(bot: FakeBot, game: Game) -> None:
     a, b = msg(bot, 1, "py: 0.2|1"), msg(bot, 1, "py: 0|2")
     await asyncio.gather(bot.on_message(a), bot.on_message(b))
-    assert "already" in said(b) and (await game.guild(1))["count"] == 1 and not bot.running
+    assert said(b) == "" and reactions(b) == [WARNING] and (await game.guild(1))["count"] == 1 and not bot.running
 
 
 async def test_other_channels_and_disabled_code(bot: FakeBot, game: Game) -> None:
