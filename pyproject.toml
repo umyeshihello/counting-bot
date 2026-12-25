@@ -1,0 +1,14 @@
+[tool.ruff]
+line-length = 130
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["ANN", "E", "F", "W", "I", "UP", "B", "C4", "PIE", "PT", "PYI", "RET", "RUF", "SIM"]
+ignore = [
+    "PT018",  # compound asserts keep the test tables short
+]
+
+[tool.mypy]
+strict = true
+python_version = "3.14"
+files = ["bot.py", "game.py", "jit.py", "maths.py", "sandbox.py", "guest/agent.py", "tests"]

@@ -54,3 +54,7 @@ Stop the bot first, since the VM tests need its slots.
 
     .venv/bin/python -m pytest tests/test_bot.py tests/test_jit.py
     sg kvm -c ".venv/bin/python -m pytest tests/test_vm.py"
+
+Lint and type check (strict, configured in `pyproject.toml`):
+
+    .venv/bin/ruff check . && .venv/bin/mypy

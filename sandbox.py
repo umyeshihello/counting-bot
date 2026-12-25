@@ -2,7 +2,16 @@
 
 Each slot has a snapshot of a clean booted VM. Every run restores it, uses it once and kills it.
 """
-import asyncio, fcntl, json, os, re, shutil, sys, time
+import asyncio
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from asyncio.subprocess import DEVNULL, Process
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,12 +39,15 @@ class Result:
     run_ms: int = 0
 
 
-def vm_config(slot, sock):
+def vm_config(slot: int, sock: str) -> dict[str, object]:
     net = f"10.201.{slot}"
     args = ("ro quiet loglevel=0 reboot=k panic=-1 nomodule random.trust_cpu=on 8250.nr_uarts=0 "
             "i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd ipv6.disable=1 "
             f"ip={net}.2::{net}.1:255.255.255.252::eth0:off init=/agent")
-    bucket = lambda b: {"bandwidth": {"size": b, "refill_time": 1000}}
+
+    def bucket(size: int) -> dict[str, object]:
+        return {"bandwidth": {"size": size, "refill_time": 1000}}
+
     return {
         "boot-source": {"kernel_image_path": str(VM / "vmlinux"), "boot_args": args},
         "drives": [{"drive_id": "rootfs", "path_on_host": str(VM / "rootfs.ext4"),
@@ -49,7 +61,7 @@ def vm_config(slot, sock):
     }
 
 
-async def api(sock, method, path, body):
+async def api(sock: str, method: str, path: str, body: dict[str, object]) -> None:
     """One request to Firecracker's HTTP API."""
     reader, writer = await asyncio.open_unix_connection(sock)
     try:
@@ -65,7 +77,7 @@ async def api(sock, method, path, body):
         writer.close()
 
 
-async def until(path, proc):
+async def until(path: Path, proc: Process) -> None:
     """Wait for a socket that Firecracker creates."""
     while not path.exists():
         if proc.returncode is not None:
@@ -74,14 +86,15 @@ async def until(path, proc):
 
 
 class Sandbox:
-    def __init__(self, slots=SLOTS):
-        self.slots, self.free = slots, asyncio.Queue()
+    def __init__(self, slots: int = SLOTS) -> None:
+        self.slots = slots
+        self.free: asyncio.Queue[int] = asyncio.Queue()
         self.waiting = self.total = 0
 
-    async def start(self):
+    async def start(self) -> None:
         """Boot one clean VM per slot and snapshot it. Must succeed before run()."""
         RUN.mkdir(exist_ok=True)
-        self.lock = open(RUN / "lock", "w")
+        self.lock = open(RUN / "lock", "w")  # noqa: SIM115 (held for the life of the process)
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -90,43 +103,41 @@ class Sandbox:
             await asyncio.wait_for(self._snapshot(slot), 30)
             self.free.put_nowait(slot)
 
-    async def _launch(self, d, *args):
+    async def _launch(self, d: Path, *args: str) -> Process:
         for name in ("api", "v"):
             (d / name).unlink(missing_ok=True)
         with open(d / "log", "wb") as log:
             return await asyncio.create_subprocess_exec(
                 str(VM / "firecracker"), "--api-sock", str(d / "api"), *args,
-                stdin=asyncio.subprocess.DEVNULL, stdout=log, stderr=log, env={}, cwd=d)
+                stdin=DEVNULL, stdout=log, stderr=log, env={}, cwd=d)
 
     @staticmethod
-    async def _destroy(proc):
+    async def _destroy(proc: Process | None) -> None:
         if proc and proc.returncode is None:
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 proc.kill()
-            except ProcessLookupError:
-                pass
             await proc.wait()
 
-    async def _snapshot(self, slot):
+    async def _snapshot(self, slot: int) -> None:
         d = RUN / str(slot)
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(mode=0o700)
         (d / "vm.json").write_text(json.dumps(vm_config(slot, str(d / "v"))))
         ready = asyncio.Event()
 
-        async def on_ready(reader, writer):
+        async def on_ready(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             await reader.read()  # until the agent has closed its side
             writer.close()
             ready.set()
 
         # Firecracker maps guest-initiated port N to <uds>_N on the host.
         server = await asyncio.start_unix_server(on_ready, d / f"v_{READY_PORT}")
-        proc = None
+        proc: Process | None = None
         try:
             proc = await self._launch(d, "--config-file", str(d / "vm.json"))
             try:
                 await asyncio.wait_for(ready.wait(), 20)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 raise SandboxError("VM did not boot: " + (d / "log").read_text(errors="replace")[-600:]) from None
             await asyncio.sleep(0.2)  # let the agent settle in accept()
             await api(str(d / "api"), "PATCH", "/vm", {"state": "Paused"})
@@ -137,7 +148,7 @@ class Sandbox:
             server.close()
             (d / f"v_{READY_PORT}").unlink(missing_ok=True)
 
-    async def run(self, lang, code):
+    async def run(self, lang: str, code: str) -> Result:
         if lang not in ("python", "bash"):
             raise ValueError(lang)
         if self.waiting >= MAX_WAITING:
@@ -151,12 +162,12 @@ class Sandbox:
             result = await self._run(RUN / str(slot), lang, code)
             self.total += 1
             return result
-        except (OSError, EOFError, ValueError, KeyError, TypeError, asyncio.TimeoutError) as e:
+        except (OSError, EOFError, ValueError, KeyError, TypeError) as e:
             raise SandboxError(f"VM failure: {type(e).__name__}: {e}") from e
         finally:
             self.free.put_nowait(slot)
 
-    async def _restore(self, d, proc):
+    async def _restore(self, d: Path, proc: Process) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         await until(d / "api", proc)
         # The memory file is mapped privately: a VM's writes never reach the snapshot.
         await api(str(d / "api"), "PUT", "/snapshot/load",
@@ -169,8 +180,9 @@ class Sandbox:
             raise SandboxError("the VM agent did not answer")
         return reader, writer
 
-    async def _run(self, d, lang, code):
-        proc = writer = None
+    async def _run(self, d: Path, lang: str, code: str) -> Result:
+        proc: Process | None = None
+        writer: asyncio.StreamWriter | None = None
         t0 = time.monotonic()
         try:
             proc = await self._launch(d)
@@ -178,9 +190,10 @@ class Sandbox:
             t1 = time.monotonic()
             job = {"lang": lang, "code": code, "timeout": TIMEOUT, "now": time.time(), "seed": os.urandom(32).hex()}
             writer.write(json.dumps(job).encode() + b"\n")
+            raw: bytes | None
             try:
                 raw = await asyncio.wait_for(reader.readline(), TIMEOUT + 1)
-            except asyncio.TimeoutError:  # guest too wedged to report its own timeout
+            except TimeoutError:  # guest too wedged to report its own timeout
                 raw = None
             except ConnectionResetError:
                 raw = b""
@@ -201,7 +214,7 @@ class Sandbox:
             await self._destroy(proc)
 
 
-async def cli(lang, code):
+async def cli(lang: str, code: str) -> None:
     s = Sandbox(1)
     await s.start()
     print(await s.run(lang, code))

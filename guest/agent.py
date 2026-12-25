@@ -3,16 +3,37 @@
 
 The host snapshots the VM while it waits in accept(). Every job runs in a fresh restore.
 """
-import ctypes, fcntl, json, os, resource, selectors, signal, socket, struct, subprocess, time
+import contextlib
+import ctypes
+import fcntl
+import json
+import os
+import resource
+import selectors
+import signal
+import socket
+import struct
+import subprocess
+import time
+from typing import TypedDict
 
 HOST_CID, PORT, READY_PORT = 2, 5000, 5001
 CAP = {"stdout": 4000, "stderr": 2000}
 UID = 1000
 
+
+class Job(TypedDict):
+    lang: str
+    code: str
+    timeout: float
+    now: float
+    seed: str
+
+
 libc = ctypes.CDLL(None, use_errno=True)
 
 
-def mount(kind, target, opts=""):
+def mount(kind: str, target: str, opts: str = "") -> None:
     os.makedirs(target, exist_ok=True)
     if libc.mount(kind.encode(), target.encode(), kind.encode(), 0, opts.encode()) != 0:
         err = ctypes.get_errno()
@@ -20,12 +41,12 @@ def mount(kind, target, opts=""):
             raise OSError(err, f"mount {target}")
 
 
-def limits():
+def limits() -> None:
     resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
-def run(job):
+def run(job: Job) -> dict[str, object]:
     path = "/tmp/main." + ("py" if job["lang"] == "python" else "sh")
     with open(path, "w") as f:
         f.write(job["code"])
@@ -37,6 +58,7 @@ def run(job):
     p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, cwd="/tmp", env=env, user=UID, group=UID,
                          extra_groups=[], preexec_fn=limits)
+    assert p.stdout and p.stderr
     out = {"stdout": bytearray(), "stderr": bytearray()}
     truncated = timed_out = killed = False
     sel = selectors.DefaultSelector()
@@ -46,13 +68,11 @@ def run(job):
         if not killed:
             timed_out = p.poll() is None and time.monotonic() >= end
             if timed_out or p.returncode is not None:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(-1, signal.SIGKILL)  # as PID 1: everything except us
-                except ProcessLookupError:
-                    pass
                 killed = True
         for key, _ in sel.select(0.02):
-            data = os.read(key.fileobj.fileno(), 65536)
+            data = os.read(key.fd, 65536)
             if not data:
                 sel.unregister(key.fileobj)
                 continue
@@ -71,7 +91,7 @@ def run(job):
             **{k: v.decode("utf-8", "replace") for k, v in out.items()}}
 
 
-def unclone(job):
+def unclone(job: Job) -> None:
     """Restores share clock and RNG state with the snapshot, so replace both."""
     time.clock_settime(time.CLOCK_REALTIME, job["now"])
     seed = bytes.fromhex(job["seed"])
@@ -80,7 +100,7 @@ def unclone(job):
         fcntl.ioctl(f, 0x5207)  # RNDRESEEDCRNG
 
 
-def main():
+def main() -> None:
     mount("proc", "/proc")
     mount("sysfs", "/sys")
     mount("devtmpfs", "/dev")
@@ -101,7 +121,7 @@ def main():
         ready.connect((HOST_CID, READY_PORT))
     s, _ = listener.accept()  # <- snapshot point
     listener.close()
-    job = json.loads(s.makefile("rb").readline())
+    job: Job = json.loads(s.makefile("rb").readline())
     unclone(job)
     s.sendall(json.dumps(run(job)).encode() + b"\n")
     while True:  # PID 1 must not exit; the host destroys the VM now

@@ -1,25 +1,33 @@
 """Native code must agree exactly with the interpreter."""
-import gc, random
+import gc
+import random
+import subprocess
+import sys
+from pathlib import Path
 
-import jit, maths, pytest
+import pytest
+
+import jit
+import maths
 from maths import MathError
 
 BINARY = ["+", "-", "*", "/", "//", "%", "^"]
 F1, F2 = sorted(maths.FUNCS), sorted(maths.FUNCS2)
-EDGE = ["0", "1", "2", "0.5", "1.5", "2.5", "3", "7", "20", "21", "22", "90", "92", "93", "100", "0.1", "0.001", "pi", "e", "tau", "phi",
+EDGE = ["0", "1", "2", "0.5", "1.5", "2.5", "3", "7", "20", "21", "22", "90", "92", "93", "100", "0.1", "0.001", "pi", "e",
+    "tau", "phi",
         str(2**31), str(2**53), str(2**53 + 1), str(2**62), str(2**63 - 1), str(2**63), str(10**18), "1000000007", "0x10",
         "0.000000000000000001", "123456789.987654321"]
 
 
 @pytest.fixture(autouse=True)
-def no_compiler_errors(monkeypatch):
+def no_compiler_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     """A crash in the compiler falls back silently in production. Here it is a failure."""
     jit.cache.clear()
     jit.templates.clear()
     monkeypatch.setattr(jit.log, "exception", lambda *a: pytest.fail(str(a)))
 
 
-def outcome(text, native):
+def outcome(text: str, native: bool) -> object:
     try:
         v = maths.evaluate(text, native)
         return type(v), v
@@ -27,24 +35,27 @@ def outcome(text, native):
         return "error"
 
 
-def same(text):
+def same(text: str) -> None:
     want = outcome(text, False)
     assert outcome(text, True) == want, text  # maybe interpreted
     assert outcome(text, True) == want, text  # maybe compiled
     assert outcome(text, True) == want, text  # native unless unsupported
 
 
-def native(text):
+def native(text: str) -> object:
     """The result of machine code alone, or None."""
     for _ in range(jit.HOT):
         maths.evaluate(text)
     return jit.run(maths.Parser(text).parse())[0]
 
 
-def tree(rng, depth):
+def tree(rng: random.Random, depth: int) -> str:
     if depth == 0 or rng.random() < .15:
         return rng.choice([rng.choice(EDGE), str(rng.randint(0, 30)), f"{rng.randint(0, 99)}.{rng.randint(0, 99)}"])
-    sub = lambda: tree(rng, depth - 1)
+
+    def sub() -> str:
+        return tree(rng, depth - 1)
+
     k = rng.random()
     if k < .5:
         return f"({sub()}{rng.choice(BINARY)}{sub()})"
@@ -55,7 +66,7 @@ def tree(rng, depth):
     return f"{rng.choice(F2)}({sub()},{sub()})"
 
 
-def test_every_operation_on_edge_values():
+def test_every_operation_on_edge_values() -> None:
     signed = EDGE + [f"(-{x})" for x in EDGE]
     for f in F1:
         for x in signed:
@@ -67,14 +78,14 @@ def test_every_operation_on_edge_values():
                 same(form.format(x, y))
 
 
-@pytest.mark.parametrize("depth,count", [(2, 700), (3, 500), (4, 150)])
-def test_random_expressions(depth, count):
+@pytest.mark.parametrize(("depth", "count"), [(2, 700), (3, 500), (4, 150)])
+def test_random_expressions(depth: int, count: int) -> None:
     rng = random.Random(depth)
     for _ in range(count):
         same(tree(rng, depth)[:200])
 
 
-def test_every_operation_really_runs_natively():
+def test_every_operation_really_runs_natively() -> None:
     args = {"acosh": "2", "fib": "9", "fact": "5", "factorial": "5", "gamma": "5"}
     for f in F1:
         assert (native(f"{f}({args.get(f, '0.5')})") is None) == (f == "lgamma"), f
@@ -83,28 +94,33 @@ def test_every_operation_really_runs_natively():
         assert native(text) is not None, text
 
 
-@pytest.mark.parametrize("text,want", [
+@pytest.mark.parametrize(("text", "want"), [
     ("0^0", 1), ("0**0", 1), ("pow(0,0)", 1), ("0.0^0", 1), ("(1-1)^(2-2)", 1), ("0^0^0", 0), ("0^(0^0)", 0), ("(0^0)^0", 1),
     ("0^0^0^0", 1), ("phi^2-phi", 1), ("PHI*2-sqrt(5)", 1), ("tau/pi", 2), ("ln(e)", 1), ("floor(pi)", 3), ("floor(e)", 2),
     ("floor(tau)", 6), ("floor(phi)", 1)])
-def test_constants_and_zero_powers(text, want):
+def test_constants_and_zero_powers(text: str, want: int) -> None:
     assert maths.as_int(maths.evaluate(text, False)) == maths.as_int(maths.evaluate(text)) == native(text) == want
 
 
-def test_traces_are_reused_with_other_numbers():
+def test_traces_are_reused_with_other_numbers() -> None:
     """Code compiled for one set of values must still be right, or bail, for every other set."""
     rng = random.Random(9)
     signed = EDGE[:10] + EDGE[16:]
+
+    def pick() -> str:
+        return rng.choice([rng.choice(signed), str(rng.randint(0, 40)), str(rng.randint(0, 2**63 - 1)),
+                           f"{rng.randint(0, 9)}.{rng.randint(1, 99)}"])
+
     for form in [f"{{}}{op}{{}}" for op in BINARY] + [f"{f}({{}},{{}})" for f in F2] + [
-            "{}*{}-1", "sqrt({}/{})", "cbrt({}/{})", "round({}/{})", "floor(-{}/{})", "ceil({}-{})", "trunc({}-{})", "sign({}-{})",
-            "abs({}-{})", "({}-{})%(3-7)", "2^({}-{})", "({}-{})^3", "({}-{})//(0-2)", "min({}/7,{}/9)", "ln({}/{})", "gcd({}-9,{}-4)"]:
+            "{}*{}-1", "sqrt({}/{})", "cbrt({}/{})", "round({}/{})", "floor(-{}/{})", "ceil({}-{})", "trunc({}-{})",
+            "sign({}-{})",
+            "abs({}-{})", "({}-{})%(3-7)", "2^({}-{})", "({}-{})^3", "({}-{})//(0-2)", "min({}/7,{}/9)", "ln({}/{})",
+            "gcd({}-9,{}-4)"]:
         for _ in range(120):
-            pick = lambda: rng.choice([rng.choice(signed), str(rng.randint(0, 40)), str(rng.randint(0, 2**63 - 1)),
-                                       f"{rng.randint(0, 9)}.{rng.randint(1, 99)}"])
             same(form.format(pick(), pick()))
 
 
-def test_register_pressure_and_calls():
+def test_register_pressure_and_calls() -> None:
     for n in (5, 9, 14, 20):
         same("+".join(f"sin({i})*(" for i in range(1, n)) + "1" + ")" * (n - 1))
         same("(" * (n - 1) + "1" + "".join(f"+cos({i}))" for i in range(1, n)))
@@ -114,15 +130,20 @@ def test_register_pressure_and_calls():
         same("-(".join(f"({i}+3)*atan2({i},2)" for i in range(1, min(n, 11))) + ")" * (min(n, 11) - 2))
 
 
-def test_overflow_goes_to_the_interpreter():
+def test_overflow_goes_to_the_interpreter() -> None:
     assert native("9223372036854775806+1") == 2**63 - 1
     assert jit.run(maths.Parser("9223372036854775807+1").parse())[0] is None
     assert maths.evaluate("9223372036854775807+1") == 2**63
 
 
-def test_same_shape_is_compiled_once(monkeypatch):
-    built, real = [], jit.Trace
-    monkeypatch.setattr(jit, "Trace", lambda *a: built.append(a) or real(*a))
+def test_same_shape_is_compiled_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    built: list[jit.Trace] = []
+    real = jit.Trace
+
+    def build(shape: jit.Node, kinds: str) -> jit.Trace:
+        built.append(real(shape, kinds))
+        return built[-1]
+    monkeypatch.setattr(jit, "Trace", build)
     for i in range(1, 50):
         assert maths.evaluate(f"{i}*3+{i}") == i * 4
         assert len(built) == (i >= jit.HOT)
@@ -130,7 +151,7 @@ def test_same_shape_is_compiled_once(monkeypatch):
     assert len(built) == 1
 
 
-def test_repeated_shapes_skip_the_parser(monkeypatch):
+def test_repeated_shapes_skip_the_parser(monkeypatch: pytest.MonkeyPatch) -> None:
     for _ in range(jit.HOT):
         maths.evaluate("fib(3) + 0x11*2.5")
     monkeypatch.setattr(maths, "Parser", lambda text: pytest.fail("parsed again"))
@@ -138,28 +159,32 @@ def test_repeated_shapes_skip_the_parser(monkeypatch):
     assert maths.evaluate("fib(10) + 7*0.5") == 58.5
 
 
-def test_lookalike_texts_do_not_share_code():
+def test_lookalike_texts_do_not_share_code() -> None:
     """Texts that resemble a compiled one but mean something else, or nothing."""
     for good in ("3+4", "log2(8)+1", "0x1+2", "1.5+2", "2*pi", "10-3"):
         same(good)
-    for text in ("\0+3", "\0+\0", "\1+2", "3+4 5", "3 5+4", "3+4.", "3.+4", "3+0x", "3+0xg", "3+0b12", "0b1+0b2", "3e5+2", "03+04",
+    for text in ("\0+3", "\0+\0", "\1+2", "3+4 5", "3 5+4", "3+4.", "3.+4", "3+0x", "3+0xg", "3+0b12", "0b1+0b2", "3e5+2",
+    "03+04",
                  "log3(8)+1", "log 2(8)+1", "log22(8)+1", "2*pi2", "2*3pi", "LOG2(8)+1", "3+4\n", "\u0663+4", "1_0+2", "3..5+2",
                  "3+99999999999999999999", "9223372036854775807+0", "9223372036854775808+0", "0.00000000000000000000001+2",
                  "0X1F+2", "1.0+2", "1.50+2", "10 - 3", "10\u22123", "-3+4", "+3+4"):
         same(text)
 
 
-def test_freed_code_is_safe():
+def test_freed_code_is_safe() -> None:
     for n in range(2, 60):
         for _ in range(jit.HOT):
             assert maths.evaluate("+".join("1" * n)) == n
-        kept = next(iter(jit.cache.popitem()[1].traces.values())).native
+        trace = next(iter(jit.cache.popitem()[1].traces.values()))
+        assert trace
+        kept = trace.native
+        del trace
         jit.templates.clear()
         gc.collect()
         assert kept(*[2] * n) == 2 * n and kept(1) is None and kept() is None
 
 
-def test_cache_is_bounded(monkeypatch):
+def test_cache_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(jit, "MAX_SHAPES", 3)
     for n in range(2, 12):
         assert maths.evaluate("+".join("1" * n)) == n
@@ -170,16 +195,17 @@ def test_cache_is_bounded(monkeypatch):
     assert all(len(t.traces) <= jit.MAX_TRACES for t in jit.cache.values())
 
 
-def test_compiler_failure_falls_back(monkeypatch):
+def test_compiler_failure_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(jit.log, "exception", lambda *a: None)
     monkeypatch.setattr(jit, "Trace", lambda *a: 1 / 0)
     assert [maths.evaluate("3+4") for _ in range(4)] == [7] * 4
 
 
-def test_optimizer():
-    def ir(text):
+def test_optimizer() -> None:
+    def ir(text: str) -> tuple[list[str], jit.Trace]:
         native(text)
         (trace,) = jit.cache[jit.shape(maths.Parser(text).parse(), [])].traces.values()
+        assert trace
         return [v.op for v in trace.ir], trace
     assert ir("floor(pi)+fact(3-3)*0")[0].count("call") == 0
     assert ir("sin(tau/e)^phi")[0] == ["ret"]  # only constants: folded completely
@@ -187,10 +213,16 @@ def test_optimizer():
     assert ir("hypot(sin(3),sin(3))")[0].count("call") == 2  # parameters may differ
     assert ir("hypot(sin(3),1)")[0].count("call") == 1
     assert ir("abs(abs(5))")[0] == ["ret"]  # literals are known to be positive
-    ops, trace = ir("fib(5)-fib(6)")
+    _, trace = ir("fib(5)-fib(6)")
     assert not any(v.check for v in trace.ir)  # table values cannot overflow here
 
 
-def test_code_pages_are_never_writable():
+def test_code_pages_are_never_writable() -> None:
     native("3+4")
-    assert not [line for line in open("/proc/self/maps") if "rwx" in line]
+    assert not [line for line in Path("/proc/self/maps").read_text().splitlines() if "rwx" in line]
+
+
+def test_command_line_shows_the_code() -> None:
+    out = subprocess.run([sys.executable, "jit.py", "3+4*2"], capture_output=True, text=True, check=True,
+                         cwd=Path(jit.__file__).parent).stdout
+    assert "v0 = mul!" in out and "bytes:" in out
