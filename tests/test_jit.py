@@ -1,5 +1,5 @@
 """Native code must agree exactly with the interpreter."""
-import random
+import gc, random
 
 import jit, maths, pytest
 from maths import MathError
@@ -15,6 +15,7 @@ EDGE = ["0", "1", "2", "0.5", "1.5", "2.5", "3", "7", "20", "21", "22", "90", "9
 def no_compiler_errors(monkeypatch):
     """A crash in the compiler falls back silently in production. Here it is a failure."""
     jit.cache.clear()
+    jit.templates.clear()
     monkeypatch.setattr(jit.log, "exception", lambda *a: pytest.fail(str(a)))
 
 
@@ -28,13 +29,15 @@ def outcome(text, native):
 
 def same(text):
     want = outcome(text, False)
-    assert outcome(text, True) == want, text  # maybe interpreted, then compiled
+    assert outcome(text, True) == want, text  # maybe interpreted
+    assert outcome(text, True) == want, text  # maybe compiled
     assert outcome(text, True) == want, text  # native unless unsupported
 
 
 def native(text):
     """The result of machine code alone, or None."""
-    maths.evaluate(text)
+    for _ in range(jit.HOT):
+        maths.evaluate(text)
     return jit.run(maths.Parser(text).parse())[0]
 
 
@@ -122,9 +125,38 @@ def test_same_shape_is_compiled_once(monkeypatch):
     monkeypatch.setattr(jit, "Trace", lambda *a: built.append(a) or real(*a))
     for i in range(1, 50):
         assert maths.evaluate(f"{i}*3+{i}") == i * 4
-    assert len(built) == 1
+        assert len(built) == (i >= jit.HOT)
     maths.evaluate("123")
     assert len(built) == 1
+
+
+def test_repeated_shapes_skip_the_parser(monkeypatch):
+    for _ in range(jit.HOT):
+        maths.evaluate("fib(3) + 0x11*2.5")
+    monkeypatch.setattr(maths, "Parser", lambda text: pytest.fail("parsed again"))
+    assert maths.evaluate("fib(4) + 0b1*3.5") == 6.5
+    assert maths.evaluate("fib(10) + 7*0.5") == 58.5
+
+
+def test_lookalike_texts_do_not_share_code():
+    """Texts that resemble a compiled one but mean something else, or nothing."""
+    for good in ("3+4", "log2(8)+1", "0x1+2", "1.5+2", "2*pi", "10-3"):
+        same(good)
+    for text in ("\0+3", "\0+\0", "\1+2", "3+4 5", "3 5+4", "3+4.", "3.+4", "3+0x", "3+0xg", "3+0b12", "0b1+0b2", "3e5+2", "03+04",
+                 "log3(8)+1", "log 2(8)+1", "log22(8)+1", "2*pi2", "2*3pi", "LOG2(8)+1", "3+4\n", "\u0663+4", "1_0+2", "3..5+2",
+                 "3+99999999999999999999", "9223372036854775807+0", "9223372036854775808+0", "0.00000000000000000000001+2",
+                 "0X1F+2", "1.0+2", "1.50+2", "10 - 3", "10\u22123", "-3+4", "+3+4"):
+        same(text)
+
+
+def test_freed_code_is_safe():
+    for n in range(2, 60):
+        for _ in range(jit.HOT):
+            assert maths.evaluate("+".join("1" * n)) == n
+        kept = next(iter(jit.cache.popitem()[1].traces.values())).native
+        jit.templates.clear()
+        gc.collect()
+        assert kept(*[2] * n) == 2 * n and kept(1) is None and kept() is None
 
 
 def test_cache_is_bounded(monkeypatch):
@@ -135,19 +167,19 @@ def test_cache_is_bounded(monkeypatch):
     for a in ("4", "5", ".5", "1.5", "2", ".25"):
         for b in ("4", "2.5", "0", "9999", ".5"):
             maths.evaluate(f"sqrt({a}+0)^sqrt({b}+0)")
-    assert all(len(t) <= jit.MAX_TRACES for t in jit.cache.values())
+    assert all(len(t.traces) <= jit.MAX_TRACES for t in jit.cache.values())
 
 
 def test_compiler_failure_falls_back(monkeypatch):
     monkeypatch.setattr(jit.log, "exception", lambda *a: None)
     monkeypatch.setattr(jit, "Trace", lambda *a: 1 / 0)
-    assert maths.evaluate("3+4") == maths.evaluate("3+4") == 7
+    assert [maths.evaluate("3+4") for _ in range(4)] == [7] * 4
 
 
 def test_optimizer():
     def ir(text):
         native(text)
-        (trace,) = jit.cache[jit.shape(maths.Parser(text).parse(), [])].values()
+        (trace,) = jit.cache[jit.shape(maths.Parser(text).parse(), [])].traces.values()
         return [v.op for v in trace.ir], trace
     assert ir("floor(pi)+fact(3-3)*0")[0].count("call") == 0
     assert ir("sin(tau/e)^phi")[0] == ["ret"]  # only constants: folded completely

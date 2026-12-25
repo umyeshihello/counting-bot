@@ -34,15 +34,16 @@ Operators: `x+y` `x-y` `-x` `x*y` `x/y` `x//y` `x%y` `x^y` (or `**`) `x!` and br
 `round` takes halves away from zero, and `%` takes the sign of the divisor.
 
 ### JIT
-`jit.py` is a small tracing JIT for x86-64 Linux with no dependencies. The first run of an expression is interpreted by
-`maths.py`, noting which results are whole numbers, fractions or doubles. Then it is compiled for exactly those kinds:
+`jit.py` is a small tracing JIT for x86-64 Linux with no dependencies. `maths.py` interprets a new
+expression. The second time, it notes which results are whole numbers, fractions or doubles, and compiles for those kinds:
 
 1. **IR and optimizer:** straight-line SSA with constant folding, value numbering, algebraic simplification, dead code
    removal, and range analysis that drops overflow checks and guards that can't fail.
 2. **Registers:** linear scan, with spilling and call-saved registers.
 3. **Machine code:** its own x86-64 encoder. Pages are never writable and executable at once.
 
-Literals are parameters, so `3+4` and `8+9` share code. Guards check every assumption, and if one fails the interpreter
+The code is a real Python builtin that takes and returns ints. It is looked up by the text minus its numbers, so `3+4` and
+`8+9` share code and repeated shapes skip the parser. Guards check every assumption, and if one fails the interpreter
 answers, so native code never changes a result. `lgamma`, non-integer `gamma`, `//` and `%` on irrational numbers,
 `min`/`max` of a rational and an irrational number, and anything over 64 bits are always interpreted.
 

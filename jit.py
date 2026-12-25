@@ -1,21 +1,28 @@
 """A small tracing JIT for expression trees: SSA IR, optimizer, register allocator, x86-64 encoder.
 
-The interpreter evaluates a new shape first and records the kind of every result: whole number,
+The interpreter evaluates a new shape first. The second time, it records the kind of every result: whole number,
 fraction or double. Compiler then emits straight-line code for exactly those kinds. Guards check
 every assumption (kinds, overflow, domains). If one fails the code gives up ("bails") and the
 interpreter answers, so native code never changes a result. Literals are parameters, so 3+4 and
 8+9 share code.
 
+Compiled traces are real Python builtins that take the literals as ints. templates maps the text of an
+expression, minus its numbers, straight to its traces, so a repeated shape is never parsed again.
+
 Exact values are 64-bit fractions n/d in lowest terms with d > 0.
 """
-import ctypes, logging, math, mmap, operator, platform, struct, subprocess, sys, tempfile
+import ctypes, logging, math, mmap, operator, platform, re, struct, subprocess, sys, tempfile
 from collections import OrderedDict, namedtuple
 from fractions import Fraction
 
 log = logging.getLogger("counting.jit")
 MAX_SHAPES = 256
 MAX_TRACES = 4  # different kind combinations per shape
-SUPPORTED = platform.machine() == "x86_64" and sys.platform == "linux"
+MAX_TEMPLATES = 1024
+HOT = 2  # compile a shape the second time it is interpreted: one-off messages aren't worth it
+# Python 3.12 made None and True immortal, so native code may return them without counting references.
+SUPPORTED = (platform.machine() == "x86_64" and sys.platform == "linux" and
+             sys.implementation.name == "cpython" and sys.version_info >= (3, 12))
 
 MIN, MAX = -2**63, 2**63 - 1
 EXACT = 2**53  # whole numbers up to here are exact as doubles
@@ -315,7 +322,7 @@ class Compiler:
         op, *args = tree
         g = self.g
         if op == "num":
-            slot, self.slots = self.slots, self.slots + 2
+            slot, self.slots = self.slots, self.slots + (1 if args[0] else 2)
             return Exact(g.param(slot, 0), g.int(1)) if args[0] else Exact(g.param(slot, 1), g.param(slot + 1, 2))
         if op == "const":
             return g.float(args[0])
@@ -602,7 +609,7 @@ METHODS |= {name: lambda self, k, v, base=base: self.log_base(k, v, base)
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 = range(16)
 SAVED = (RBP, R12, R13, R14, R15)  # survive calls
 FREE = (RCX, RSI, R8, R9, R10)
-# Scratch, never allocated: rax, rdx, r11, xmm14, xmm15. The argument buffer is in rdi, or rbx if there are calls.
+# Scratch, never allocated: rax, rdx, rdi, r11, xmm14, xmm15. rbx points to the trace's buffer: 2 results, then literals.
 Mem = namedtuple("Mem", "base disp")
 Pool = namedtuple("Pool", "data")  # a constant stored after the code
 CC = {"eq": 4, "ne": 5, "lt": 12, "ge": 13, "le": 14, "gt": 15}
@@ -612,33 +619,61 @@ FBIN = {"fadd": 0x58, "fmul": 0x59, "fsub": 0x5C, "fmin": 0x5D, "fdiv": 0x5E, "f
 
 
 class Assembler:
-    def __init__(self, code):
+    """Emits PyObject *f(PyObject *self, PyObject *const *args, Py_ssize_t nargs)."""
+
+    def __init__(self, code, params, buffer):
         self.code, self.out = code, bytearray()
         self.bails, self.pool_refs = [], []
-        self.base = RBX if any(v.op == "call" for v in code) else RDI
         self.slots, self.used = 0, set()
         self.allocate()
-        saved = [RBX] * (self.base == RBX) + sorted(self.used & set(SAVED))
+        saved = sorted({RBX, R12} | self.used & set(SAVED) if params else {RBX} | self.used & set(SAVED))
         frame = self.slots * 8
-        if self.base == RBX and (len(saved) * 8 + frame) % 16 != 8:
+        if (len(saved) * 8 + frame) % 16 != 8:
             frame += 8  # calls need rsp aligned to 16
+
+        def leave():
+            if frame:
+                self.op(0x81, 0, RSP, imm=struct.pack("<i", frame))
+            for r in reversed(saved):
+                self.raw(b"\x41" * (r > 7) + bytes([0x58 + (r & 7)]))
+
         for r in saved:
             self.raw(b"\x41" * (r > 7) + bytes([0x50 + (r & 7)]))
         if frame:
             self.op(0x81, 5, RSP, imm=struct.pack("<i", frame))
-        if self.base == RBX:
-            self.op(0x8B, RBX, RDI)
-        for v in code:
+        self.op(0x83, 7, RDX, imm=bytes([params]))  # cmp nargs, params
+        self.bail_if(5)
+        self.address(RBX, buffer)
+        if params:
+            self.op(0x8B, R12, RSI)
+        for k in range(params):
+            self.op(0x8B, RDI, Mem(R12, 8 * k))
+            self.address(RAX, PY_TO_INT)
+            self.raw(b"\xFF\xD0")
+            self.op(0x89, RAX, Mem(RBX, 16 + 8 * k))
+        for v in code[:-1]:
             getattr(self, "do_" + v.op)(v)
-        leave = lambda: (self.op(0x81, 0, RSP, imm=struct.pack("<i", frame)) if frame else None,
-                         [self.raw(b"\x41" * (r > 7) + bytes([0x58 + (r & 7)])) for r in reversed(saved)], self.raw(b"\xC3"))
-        self.raw(b"\xB8\x01\0\0\0")  # mov eax, 1
-        leave()
-        if self.bails:
-            for at in self.bails:
-                self.patch32(at)
-            self.raw(b"\x31\xC0")  # xor eax, eax
+        result = code[-1].args
+        if len(result) == 2 and result[1].hi != 1:  # a fraction goes through the buffer
+            for k, x in enumerate(result):
+                self.load_value(RAX, x)
+                self.op(0x89, RAX, Mem(RBX, 8 * k))
             leave()
+            self.address(RAX, id(True))
+            self.raw(b"\xC3")
+        else:
+            if result[0].type == "f":
+                self.fload(0, self.at(result[0]))
+            else:
+                self.load_value(RDI, result[0])
+            leave()
+            self.address(RAX, PY_FROM_FLOAT if result[0].type == "f" else PY_FROM_INT)
+            self.raw(b"\xFF\xE0")  # tail call: jmp rax
+        for at in self.bails:
+            self.patch32(at)
+        leave()
+        self.address(RAX, id(None))
+        self.raw(b"\xC3")
         self.size = len(self.out)
         self.place_pool()
 
@@ -676,7 +711,7 @@ class Assembler:
         """Where a value lives: register, Mem, Pool, or a Python int for a constant."""
         if v.op == "int":
             return v.imm
-        return Pool(v.imm) if v.op == "float" else Mem(self.base, 16 + 8 * v.imm) if v.op == "param" else v.loc
+        return Pool(v.imm) if v.op == "float" else Mem(RBX, 16 + 8 * v.imm) if v.op == "param" else v.loc
 
     # ---- encoding ----
 
@@ -1027,50 +1062,97 @@ class Assembler:
         self.raw(b"\xFF\xD0")
         self.fstore(v.loc, 0)
 
-    def do_ret(self, v):
-        for i, x in enumerate(v.args):
-            slot = Mem(self.base, 8 * i)
-            if x.type == "f":
-                self.fload(15, self.at(x))
-                self.fstore(slot, 15)
-            elif x.op == "int" and -2**31 <= x.imm < 2**31:
-                self.op(0xC7, 0, slot, imm=struct.pack("<i", x.imm))
-            else:
-                self.load_value(RAX, x)
-                self.store(slot, RAX)
-
 
 # ---------------------------------------------------------------- running traces
 
-class Trace:
-    """Executable machine code. Pages are writable first, then executable, never both."""
-
-    def __init__(self, shape, kinds):
-        c = Compiler(shape, kinds)
-        a = Assembler(c.code)
-        self.ir, self.exact, self.machine_code = c.code, c.exact, bytes(a.out[:a.size])
-        self.buffer = (ctypes.c_int64 * (2 + c.slots))()
-        self.pages = mmap.mmap(-1, max(1, len(a.out)), prot=mmap.PROT_READ | mmap.PROT_WRITE)
-        self.pages.write(bytes(a.out))
-        address = ctypes.addressof(ctypes.c_char.from_buffer(self.pages))
-        if MPROTECT(address, len(a.out), mmap.PROT_READ | mmap.PROT_EXEC):
-            raise OSError(ctypes.get_errno(), "mprotect")
-        self.call = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(address)
-
-    def run(self, literals):
-        """The value, or None after a bail."""
-        b = self.buffer
-        b[2:] = literals
-        if not self.call(b):
-            return None
-        return Fraction(b[0], b[1]) if self.exact else ctypes.c_double.from_buffer(b).value
+class MethodDef(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_char_p), ("function", ctypes.c_void_p), ("flags", ctypes.c_int), ("doc", ctypes.c_char_p)]
 
 
 if SUPPORTED:
     MPROTECT = ctypes.CDLL(None, use_errno=True).mprotect
     MPROTECT.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    PY_TO_INT, PY_FROM_INT, PY_FROM_FLOAT = (ctypes.cast(getattr(ctypes.pythonapi, name), ctypes.c_void_p).value for name in (
+        "PyLong_AsLongLong", "PyLong_FromLongLong", "PyFloat_FromDouble"))
+    NEW_BUILTIN = ctypes.PYFUNCTYPE(ctypes.py_object, ctypes.POINTER(MethodDef), ctypes.py_object, ctypes.c_void_p)(
+        ("PyCFunction_NewEx", ctypes.pythonapi))
+METH_FASTCALL = 0x80
 
-cache = OrderedDict()  # shape -> {kinds: Trace, or None if unsupported}
+
+class Trace:
+    """Executable machine code. Pages are writable first, then executable, never both.
+
+    call(*literals) returns the value, or None after a bail. Literals must be ints in 0..MAX.
+    """
+
+    def __init__(self, shape, kinds):
+        c = Compiler(shape, kinds)
+        if c.slots > 100:
+            raise Unsupported("too many literals")
+        self.buffer = (ctypes.c_int64 * (2 + c.slots))()
+        a = Assembler(c.code, c.slots, ctypes.addressof(self.buffer))
+        self.ir, self.machine_code = c.code, bytes(a.out[:a.size])
+        pages = mmap.mmap(-1, len(a.out), prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        pages.write(a.out)
+        address = ctypes.addressof(ctypes.c_char.from_buffer(pages))
+        if MPROTECT(address, len(a.out), mmap.PROT_READ | mmap.PROT_EXEC):
+            raise OSError(ctypes.get_errno(), "mprotect")
+        method = MethodDef(b"trace", address, METH_FASTCALL, None)
+        method.keep = pages, self.buffer
+        self.native = NEW_BUILTIN(method, method, None)  # as its "self", method lives exactly as long as the builtin
+        result = c.code[-1].args
+        self.call = self.call_fraction if len(result) == 2 and result[1].hi != 1 else self.native
+
+    def call_fraction(self, *literals):
+        return Fraction(self.buffer[0], self.buffer[1]) if self.native(*literals) else None
+
+
+class Shape:
+    """Everything compiled for one expression shape."""
+
+    def __init__(self):
+        self.traces = {}  # kinds -> Trace, or None if unsupported
+        self.calls = []
+        self.seen = 0  # times interpreted
+
+
+cache = OrderedDict()  # shape -> Shape
+templates = {}  # text without its numbers -> Shape
+NUMBER = re.compile(r"(?<![a-z0-9.])(0x[0-9a-f]+|0b[01]+|[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", re.I | re.A)
+
+
+def template(text):
+    """(text with its numbers replaced by markers, the numbers as literals)
+
+    Only texts that parsed are ever stored. In those a number is always next to an operator, bracket,
+    comma or space, so any other text with the same template has the same tree.
+    """
+    parts = NUMBER.split(text)
+    numbers = parts[1::2]
+    try:
+        return "\0".join(parts[::2]), [*map(int, numbers)]
+    except ValueError:  # decimals, hex or binary
+        literals = []
+        for i, t in enumerate(numbers):
+            v = Fraction(int(t, 0) if t[:2].lower() in ("0x", "0b") else t)
+            literals.append(v.numerator)
+            if v.denominator != 1:
+                literals.append(v.denominator)
+            parts[2 * i + 1] = "\0" if v.denominator == 1 else "\1"
+        return "".join(parts), literals
+
+
+def quick(text):
+    """The value of a text whose template has been compiled, else None."""
+    key, literals = template(text)
+    known = templates.get(key)
+    if known is None or (len(text) > 18 and literals and max(literals) > MAX):
+        return None
+    for call in known.calls:
+        v = call(*literals)
+        if v is not None:
+            return v
+    return None
 
 
 def shape(tree, literals):
@@ -1078,7 +1160,9 @@ def shape(tree, literals):
     op, *args = tree
     if op == "num":
         v = args[0]
-        literals += (v.numerator, v.denominator)
+        literals.append(v.numerator)
+        if v.denominator != 1:
+            literals.append(v.denominator)
         return "num", v.denominator == 1
     return tree if op == "const" else (op, *(shape(a, literals) for a in args))
 
@@ -1089,33 +1173,46 @@ def run(tree):
         return None, None
     literals = []
     key = shape(tree, literals)
-    if max(literals, default=0) > MAX:
-        return None, None
-    traces = cache.get(key)
-    if traces:
-        cache.move_to_end(key)
-        for t in traces.values():
-            v = t and t.run(literals)
+    known = cache.get(key)
+    if known is None:
+        return None, key
+    cache.move_to_end(key)
+    if max(literals, default=0) <= MAX:
+        for call in known.calls:
+            v = call(*literals)
             if v is not None:
                 return v, key
     return None, key
 
 
-def learn(key, kinds):
-    """Compile a shape for the kinds that the interpreter just saw."""
-    traces = cache.setdefault(key, {})
+def learn(text, key, kinds):
+    """Compile a hot shape for the kinds that the interpreter just saw, and let quick() find it by text."""
+    known = cache.get(key)
+    if known is None:
+        known = cache[key] = Shape()
+    known.seen += 1
     kinds = "".join(kinds)
-    if kinds in traces or len(traces) >= MAX_TRACES:
-        return
-    try:
-        traces[kinds] = Trace(key, kinds)
-    except Unsupported:
-        traces[kinds] = None
-    except Exception:
-        log.exception("could not compile %s for %s", key, kinds)
-        traces[kinds] = None
+    if known.seen >= HOT and kinds not in known.traces and len(known.traces) < MAX_TRACES:
+        known.traces[kinds] = None
+        try:
+            t = known.traces[kinds] = Trace(key, kinds)
+            known.calls.append(t.call)
+        except Unsupported:
+            pass
+        except Exception:
+            log.exception("could not compile %s for %s", key, kinds)
     if len(cache) > MAX_SHAPES:
         cache.popitem(last=False)
+    remember(text, key)
+
+
+def remember(text, key):
+    if key in cache:
+        name = template(text)[0]
+        templates.pop(name, None)
+        templates[name] = cache[key]
+        if len(templates) > MAX_TEMPLATES:
+            del templates[next(iter(templates))]
 
 
 def main(text):  # python jit.py '2^3-1' shows the optimized IR and the machine code

@@ -227,29 +227,38 @@ def interpret(node, kinds):
 
 
 def evaluate(text, native=True):
-    """Return a Fraction or float; raise MathError for anything invalid. native=False is for tests."""
+    """Return an int, a Fraction that is not whole, or a float that is not near a whole number.
+
+    Raises MathError for anything invalid. native=False is for tests.
+    """
     if len(text) > 200:
         raise MathError("expression is too long")
-    text = text.replace("×", "*").replace("÷", "/").replace("−", "-")
+    if text.isascii() and text.isdigit():
+        return int(text)
+    if native:
+        v = jit.quick(text)
+        if v is not None:
+            return v
     try:
-        tree = Parser(text).parse()
+        tree = Parser(text.replace("×", "*").replace("÷", "/").replace("−", "-")).parse()
         v = key = None
         if native and tree[0] not in ("num", "const"):
             v, key = jit.run(tree)
-        if v is None:
-            kinds = []
-            v = interpret(tree, kinds)
-            if key:
-                jit.learn(key, kinds)
-        return norm(v)
+            if v is not None:
+                jit.remember(text, key)
+                return v
+        kinds = []
+        v = norm(interpret(tree, kinds))
+        if key:
+            jit.learn(text, key, kinds)
+        return v.numerator if isinstance(v, Fraction) and v.is_integer() else v
     except (ArithmeticError, ValueError, RecursionError, TypeError) as e:
         raise MathError(str(e)[:100] or "cannot evaluate") from e
 
 
 def as_int(v):
-    return v.numerator if isinstance(v, Fraction) and v.denominator == 1 else None
+    return v if isinstance(v, int) else None
 
 
 def show(v):
-    n = as_int(v)
-    return str(n) if n is not None else f"{float(v):.12g}"
+    return str(v) if isinstance(v, int) else f"{float(v):.12g}"
