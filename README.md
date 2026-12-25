@@ -1,0 +1,29 @@
+# Counting bot
+
+A Discord counting bot where a message can also be a Python or bash program that prints the next number.
+Each program runs in its own Firecracker microVM: 1 vCPU, 500 MB RAM, 15 s limit, internet access.
+
+## Run it
+1. Create an application at https://discord.com/developers/applications. On the Bot page, turn on **Message Content Intent** and copy the token.
+2. Invite it with scopes `bot applications.commands` and permissions View Channels, Send Messages, Embed Links, Read Message History, Add Reactions, plus Manage Roles if you want a fail role.
+3. `./setup.sh` builds everything. Put the token in `.env`.
+4. `sudo systemctl enable --now counting-bot`
+5. In Discord: `c!channel` in the counting channel, then count from 1. `c!help` lists everything.
+
+Change `PREFIX` in `.env` if the original counting bot is in the same server, since it also uses `c!`.
+Logs: `journalctl -u counting-bot -f`. Data: `counting.db`.
+
+## How code runs
+- At startup the bot boots one clean VM per slot and snapshots it. Each program gets a fresh restore, which is killed afterwards.
+- There is no non-VM fallback. If a VM fails, the message isn't counted and nothing resets.
+- `calc` and maths messages use a small bounded parser in `maths.py`. They never execute code, so they don't need a VM.
+- Two VMs run at once (`SLOTS` in `sandbox.py`, and the count passed to `network.sh`). Others queue. One program per user at a time.
+- Results settle in message order, so a slow program can't be overtaken by a later message.
+- VMs can reach the public internet but not the host, LAN, tailnet or each other. Mail ports are blocked, new connections are rate limited, and upload is capped at 20 Mbit/s.
+- To add packages, edit `guest/Dockerfile`, rerun `setup.sh` and restart the bot.
+
+## Tests
+Stop the bot first, since the VM tests need its slots.
+
+    .venv/bin/python -m pytest tests/test_bot.py
+    sg kvm -c ".venv/bin/python -m pytest tests/test_vm.py"
