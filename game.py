@@ -60,12 +60,14 @@ def parse_number(text: str, allow_maths: bool = True) -> int | None:
         return None
 
 
-def output_number(result: Result) -> int | None:
-    """The integer a program counted, else None."""
-    if result.timed_out or result.exit != 0 or result.truncated:
+def output_number(result: Result, allow_maths: bool = True) -> int | None:
+    """The integer a program counted, else None. It may print maths, such as log10(100)."""
+    text = result.stdout.strip()
+    if result.timed_out or result.exit != 0 or result.truncated or "\n" in text:
         return None
-    m = CODE_INT.fullmatch(result.stdout.strip())
-    return int(m[1]) if m else None
+    if m := CODE_INT.fullmatch(text):
+        return int(m[1])
+    return parse_number(text) if allow_maths else None
 
 
 @dataclass

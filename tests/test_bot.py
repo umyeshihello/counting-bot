@@ -76,7 +76,9 @@ def test_code_parsing(text: str, want: tuple[str, str] | None) -> None:
 
 
 @pytest.mark.parametrize(("out", "exit", "to", "want"), [("5\n", 0, False, 5), ("5.0", 0, False, 5), ("5.5", 0, False, None),
-    ("5", 1, False, None), ("5", 0, True, None), ("5 6", 0, False, None), ("", 0, False, None), ("9" * 4000, 0, False, None)])
+    ("5", 1, False, None), ("5", 0, True, None), ("5 6", 0, False, None), ("", 0, False, None), ("9" * 4000, 0, False, None),
+    ("log10(100)\n", 0, False, 2), ("2.0000000000000004", 0, False, None), ("1\n+1", 0, False, None),
+    ("log10(100)", 1, False, None), ("hello", 0, False, None)])
 def test_output(out: str, exit: int, to: bool, want: int | None) -> None:
     assert output_number(Result(out, "", exit, to, False)) == want
 
@@ -219,6 +221,20 @@ async def test_vm_failure_and_bad_output_never_ruin(bot: FakeBot, game: Game) ->
     m = msg(bot, 2, "py: 0|7")
     await bot.on_message(m)
     assert "RUINED" in said(m) and "**7**" in said(m) and (await game.guild(1))["count"] == 0
+
+
+async def test_code_may_print_maths(bot: FakeBot, game: Game) -> None:
+    await bot.on_message(msg(bot, 1, "1"))
+    m = msg(bot, 2, " ```py\n0|log10(100)\n\n```")
+    await bot.on_message(m)
+    assert "**2**" in said(m)
+    m = msg(bot, 1, "```bash\n0|sqrt(9)\n```")
+    await bot.on_message(m)
+    assert "**3**" in said(m)
+    await game.set(1, maths=0)
+    m = msg(bot, 2, "```py\n0|log10(10000)\n```")
+    await bot.on_message(m)
+    assert "Not counted" in said(m) and (await game.guild(1))["count"] == 3
 
 
 async def test_one_program_per_user(bot: FakeBot, game: Game) -> None:
