@@ -1,4 +1,4 @@
-"""Discord counting bot. Python and bash only ever run in sandbox.py microVMs."""
+"""Discord counting bot. Python, bash and Node.js only ever run in sandbox.py microVMs."""
 import asyncio
 import contextlib
 import logging
@@ -30,14 +30,14 @@ A mistake resets the count to 0.
 
 **Ways to count**
 `7` or maths: `3!+1`, `sqrt(49)`, `fib(6)-1` (functions are listed in the README)
-One-liners: `py: print(3+4)`, `$ echo $((3+4))`
-A whole message that is a \\`\\`\\`py or \\`\\`\\`bash block
+One-liners: `py: print(3+4)`, `js: console.log(3+4)`, `$ echo $((3+4))`
+A whole message that is a \\`\\`\\`py, \\`\\`\\`js or \\`\\`\\`bash block
 Code must print just a number or maths, like `log10(100)`, and exit 0.
-\N{WARNING SIGN}\ufe0f means it wasn't counted. See its output with `{p}py` or `{p}bash`.
+\N{WARNING SIGN}\ufe0f means it wasn't counted. See its output with `{p}py`, `{p}js` or `{p}bash`.
 Each run gets a new VM: 1 core, 500 MB, 15 s, internet.
 
 **Commands** (`{p}` or `/`)
-`calc` `py` `bash` `user` `server` `stats`
+`calc` `py` `js` `bash` `user` `server` `stats`
 {scoreboard}`slb` top users here
 
 **Admin**
@@ -332,6 +332,10 @@ class Commands(commands.Cog):
     @command("Run Python in a new VM without counting", "python")
     async def py(self, ctx: Ctx, *, code: str) -> None:
         await self.execute(ctx, "python", code)
+
+    @command("Run JavaScript with Node.js in a new VM without counting", "node")
+    async def js(self, ctx: Ctx, *, code: str) -> None:
+        await self.execute(ctx, "node", code)
 
     @command("Run bash in a new VM without counting", "sh")
     async def bash(self, ctx: Ctx, *, code: str) -> None:

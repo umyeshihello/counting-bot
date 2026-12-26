@@ -20,6 +20,7 @@ from typing import TypedDict
 HOST_CID, PORT, READY_PORT = 2, 5000, 5001
 CAP = {"stdout": 4000, "stderr": 2000}
 UID = 1000
+LANGS = {"python": ("python3", "py"), "bash": ("bash", "sh"), "node": ("node", "js")}  # interpreter, file extension
 
 
 class Job(TypedDict):
@@ -47,15 +48,15 @@ def limits() -> None:
 
 
 def run(job: Job) -> dict[str, object]:
-    path = "/tmp/main." + ("py" if job["lang"] == "python" else "sh")
+    interpreter, extension = LANGS[job["lang"]]
+    path = f"/tmp/main.{extension}"
     with open(path, "w") as f:
         f.write(job["code"])
     os.chmod(path, 0o644)
-    argv = ["python3" if job["lang"] == "python" else "bash", path]
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/tmp",
            "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "USER": "counter"}
     end = time.monotonic() + job["timeout"]
-    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    p = subprocess.Popen([interpreter, path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, cwd="/tmp", env=env, user=UID, group=UID,
                          extra_groups=[], preexec_fn=limits)
     assert p.stdout and p.stderr
@@ -114,6 +115,7 @@ def main() -> None:
     # Pull the interpreters into the page cache so restored VMs start them quickly.
     subprocess.run(["python3", "-c", "import json, math, random, re, sys"], check=True)
     subprocess.run(["bash", "-c", "seq 1 | cat; echo 1+1 | bc"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["node", "-e", "console.log(1)"], check=True, stdout=subprocess.DEVNULL)
     listener = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
     listener.bind((socket.VMADDR_CID_ANY, PORT))
     listener.listen(1)

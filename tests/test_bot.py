@@ -67,9 +67,11 @@ def test_maths_can_be_disabled() -> None:
 @pytest.mark.parametrize(("text", "want"), [
     ("```py\nprint(1)\n```", ("python", "print(1)")), ("```bash\necho 1```", ("bash", "echo 1")),
     ("```SH\necho 1\n```", ("bash", "echo 1")), ("py: print(1)", ("python", "print(1)")),
+    ("```js\nf(1)\n```", ("node", "f(1)")), ("```JavaScript\nf(1)\n```", ("node", "f(1)")), ("js: f(1)", ("node", "f(1)")),
+    ("node: `f(1)`", ("node", "f(1)")),
     ("py: `print(1)`", ("python", "print(1)")), ("$ echo 1", ("bash", "echo 1")), ("bash: echo `echo 1`", ("bash",
     "echo `echo 1`")),
-    ("```\n1\n```", None), ("```js\n1\n```", None), ("$5", None), ("hi ```py\n1\n```", None), ("```py\n\n```", None), ("5", None),
+    ("```\n1\n```", None), ("```rs\n1\n```", None), ("$5", None), ("hi ```py\n1\n```", None), ("```py\n\n```", None), ("5", None),
 ])
 def test_code_parsing(text: str, want: tuple[str, str] | None) -> None:
     assert parse_code(text) == want
@@ -262,6 +264,7 @@ async def test_other_channels_and_disabled_code(bot: FakeBot, game: Game) -> Non
 async def test_every_command(bot: FakeBot, game: Game) -> None:
     await bot.on_message(msg(bot, 1, "1"))
     for text, want in {"help": "15 s", "calc 2^10": "1024", "calc 1/0": "Can't", "py 0|hey": "hey", "bash ```sh\n0|yo\n```": "yo",
+                       "js 0|hi": "hi", "node 0|ho": "ho",
                        "cs": "Current", "lb": "High", "tlb": "Total", "ulb": "<@1>", "slb 1": "<@1>", "user": "100.00%",
                        "server": "High score", "stats": "VMs", "py 0|boom": "VM couldn't"}.items():
         m = msg(bot, 1, "C!" + text)
@@ -301,7 +304,7 @@ async def test_failrole_and_delete_notice(bot: FakeBot, game: Game, monkeypatch:
 
 async def test_slash_definitions_are_valid(bot: FakeBot) -> None:
     cmds = [c.to_dict(bot.tree) for c in bot.tree.get_commands()]
-    assert len(cmds) == 17 and all(len(c["description"]) <= 100 for c in cmds)
+    assert len(cmds) == 18 and all(len(c["description"]) <= 100 for c in cmds)
 
 
 async def test_scoreboard_can_be_disabled(game: Game, monkeypatch: pytest.MonkeyPatch, bot: FakeBot) -> None:
@@ -312,7 +315,7 @@ async def test_scoreboard_can_be_disabled(game: Game, monkeypatch: pytest.Monkey
     off = FakeBot(game, FakeVM())
     await off.add_commands()
     slash = {c.name for c in off.tree.get_commands()}
-    assert len(slash) == 13 and "slb" in slash
+    assert len(slash) == 14 and "slb" in slash
     for name in ("cs", "lb", "tlb", "ulb"):
         assert name not in slash and off.get_command(name) is None
 

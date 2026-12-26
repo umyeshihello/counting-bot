@@ -27,9 +27,10 @@ CREATE TABLE IF NOT EXISTS failroles(
 """
 
 LANGS = {"py": "python", "python": "python", "python3": "python",
-         "bash": "bash", "sh": "bash", "shell": "bash"}
+         "bash": "bash", "sh": "bash", "shell": "bash",
+         "js": "node", "javascript": "node", "node": "node", "nodejs": "node"}
 FENCE = re.compile(r"```([a-z0-9]+)[ \t]*\n(.*?)\n?```", re.S | re.I)
-INLINE = re.compile(r"(py|python|bash|sh):\s*(.+)", re.S | re.I)
+INLINE = re.compile(r"(py|python|bash|sh|js|node):\s*(.+)", re.S | re.I)
 CODE_INT = re.compile(r"([+-]?[0-9]{1,30})(?:\.0+)?")
 
 

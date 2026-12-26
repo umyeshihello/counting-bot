@@ -149,7 +149,7 @@ class Sandbox:
             (d / f"v_{READY_PORT}").unlink(missing_ok=True)
 
     async def run(self, lang: str, code: str) -> Result:
-        if lang not in ("python", "bash"):
+        if lang not in ("python", "bash", "node"):
             raise ValueError(lang)
         if self.waiting >= MAX_WAITING:
             raise SandboxError("too many programs are queued")

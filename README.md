@@ -1,6 +1,6 @@
 # Counting bot
 
-A Discord counting bot where a message can also be a Python or bash program that prints the next number.
+A Discord counting bot where a message can also be a Python, Node.js or bash program that prints the next number.
 Each program runs in its own Firecracker microVM: 1 vCPU, 500 MB RAM, 15 s limit, internet access.
 
 ## Run it

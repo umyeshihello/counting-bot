@@ -22,8 +22,32 @@ async def test_languages_and_errors(vm: Sandbox) -> None:
     assert (r.stdout, r.exit, r.timed_out) == ("42\n", 0, False)
     r = await vm.run("bash", "diff <(echo a) <(echo a) && echo $((6*7)); exit 3")
     assert (r.stdout, r.exit) == ("42\n", 3)
+    r = await vm.run("node", "console.log(6*7)")
+    assert (r.stdout, r.stderr, r.exit) == ("42\n", "", 0)
+    r = await vm.run("node", "throw new TypeError('no')")
+    assert r.exit == 1 and "TypeError" in r.stderr
     r = await vm.run("python", "1/0")
     assert r.exit == 1 and "ZeroDivisionError" in r.stderr
+
+
+@pytest.mark.parametrize("code", [
+    "const fs = require('fs'); console.log(fs.readdirSync('/tmp').length)",
+    "import fs from 'node:fs'; console.log(fs.readdirSync('/tmp').length)",
+    "console.log(await Promise.resolve(1))",
+    "setTimeout(() => console.log(1), 200)",
+])
+async def test_node_module_styles(vm: Sandbox, code: str) -> None:
+    r = await vm.run("node", code)
+    assert (r.stdout, r.stderr, r.exit) == ("1\n", "", 0)
+
+
+async def test_node_is_contained(vm: Sandbox) -> None:
+    r = await vm.run("node", "console.log(process.getuid(), require('os').cpus().length)")
+    assert r.stdout == "1000 1\n"
+    r = await vm.run("node", "const x = []; for (;;) x.push(new Array(1e6).fill(Math.random()))")
+    assert r.timed_out or r.exit != 0
+    rs = await asyncio.gather(*[vm.run("node", "console.log(Math.random(), crypto.randomUUID())") for _ in range(4)])
+    assert len({w for r in rs for w in r.stdout.split()}) == 8
 
 
 async def test_is_a_vm_with_the_requested_limits(vm: Sandbox) -> None:
@@ -36,6 +60,7 @@ async def test_is_a_vm_with_the_requested_limits(vm: Sandbox) -> None:
 @pytest.mark.parametrize(("lang", "code"), [
     ("python", "print('partial', flush=True)\nwhile True: pass"),
     ("bash", "echo partial; exec sleep 100"),
+    ("node", "console.log('partial'); for (;;);"),
     ("bash", "echo partial; exec >&- 2>&-; sleep 100"),
 ])
 async def test_timeout(vm: Sandbox, lang: str, code: str) -> None:
@@ -86,6 +111,8 @@ async def test_internet_works(vm: Sandbox) -> None:
         r = await vm.run("bash", "curl -sS -o /dev/null -w '%{http_code}' https://example.com")
         assert r.stdout == "200", r
     r = await vm.run("python", "import requests; print(requests.get('https://pypi.org/simple/pip/').status_code)")
+    assert r.stdout == "200\n", r
+    r = await vm.run("node", "console.log((await fetch('https://example.com')).status)")
     assert r.stdout == "200\n", r
 
 
