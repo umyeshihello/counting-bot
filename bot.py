@@ -18,6 +18,9 @@ from sandbox import Result, Sandbox, SandboxError
 
 log = logging.getLogger("counting")
 PREFIX = os.environ.get("PREFIX", "c!")
+# Leaderboards that compare servers. Pointless while the bot is in only one.
+SCOREBOARD_ENABLED = os.environ.get("SCOREBOARD_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
+SCOREBOARD = ("cs", "lb", "tlb", "ulb")
 NOBODY = discord.AllowedMentions.none()
 DURATION = re.compile(r"([0-9]{1,5})([smhd])")
 UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -35,7 +38,7 @@ Each run gets a new VM: 1 core, 500 MB, 15 s, internet.
 
 **Commands** (`{p}` or `/`)
 `calc` `py` `bash` `user` `server` `stats`
-`cs` current scores, `lb` high scores, `tlb` total scores, `ulb` users, `slb` users here
+{scoreboard}`slb` top users here
 
 **Admin**
 `channel` `disablemaths on/off` `disablecode on/off` `numbersonly on/off`
@@ -86,9 +89,15 @@ class CountingBot(commands.Bot):
         self.running: set[int] = set()
 
     async def setup_hook(self) -> None:
-        await self.add_cog(Commands(self))
+        await self.add_commands()
         self.expire_failroles.start()
         await self.tree.sync()
+
+    async def add_commands(self) -> None:
+        await self.add_cog(Commands(self))
+        if not SCOREBOARD_ENABLED:
+            for name in SCOREBOARD:
+                self.remove_command(name)  # the slash command too
 
     async def on_ready(self) -> None:
         log.info("ready as %s in %d servers", self.user, len(self.guilds))
@@ -306,7 +315,8 @@ class Commands(commands.Cog):
 
     @command("How to count, and every command")
     async def help(self, ctx: Ctx) -> None:
-        await ctx.send(HELP.replace("{p}", PREFIX))
+        scoreboard = "`cs` current scores, `lb` high scores, `tlb` total scores, `ulb` top users everywhere\n"
+        await ctx.send(HELP.replace("{p}", PREFIX).replace("{scoreboard}", scoreboard if SCOREBOARD_ENABLED else ""))
 
     @command("Evaluate a mathematical expression")
     async def calc(self, ctx: Ctx, *, expression: str) -> None:

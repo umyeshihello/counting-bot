@@ -12,7 +12,7 @@ import discord
 import pytest
 
 import maths
-from bot import Commands, CountingBot, describe
+from bot import CountingBot, describe
 from game import Game, Outcome, Settings, output_number, parse_code, parse_number
 from sandbox import Result, Sandbox, SandboxError
 
@@ -167,7 +167,7 @@ class FakeBot(CountingBot):
 async def bot(game: Game) -> FakeBot:
     b = FakeBot(game, FakeVM())
     b.loop = asyncio.get_running_loop()
-    await b.add_cog(Commands(b))
+    await b.add_commands()
     fake: Any = b  # replace the parts that talk to Discord
     fake._connection.user = NS(id=999, mention="<@999>")
     fake.http.send_message = AsyncMock(side_effect=lambda _c, params: b.sent.append(str(params.payload)))
@@ -302,6 +302,19 @@ async def test_failrole_and_delete_notice(bot: FakeBot, game: Game, monkeypatch:
 async def test_slash_definitions_are_valid(bot: FakeBot) -> None:
     cmds = [c.to_dict(bot.tree) for c in bot.tree.get_commands()]
     assert len(cmds) == 17 and all(len(c["description"]) <= 100 for c in cmds)
+
+
+async def test_scoreboard_can_be_disabled(game: Game, monkeypatch: pytest.MonkeyPatch, bot: FakeBot) -> None:
+    assert "`lb`" in await command(bot, msg(bot, 1, "c!help"))
+    monkeypatch.setattr("bot.SCOREBOARD_ENABLED", False)
+    reply = await command(bot, msg(bot, 1, "c!help"))
+    assert "`lb`" not in reply and "`slb`" in reply and "{scoreboard}" not in reply
+    off = FakeBot(game, FakeVM())
+    await off.add_commands()
+    slash = {c.name for c in off.tree.get_commands()}
+    assert len(slash) == 13 and "slb" in slash
+    for name in ("cs", "lb", "tlb", "ulb"):
+        assert name not in slash and off.get_command(name) is None
 
 
 def test_output_cannot_escape_the_block() -> None:

@@ -11,6 +11,7 @@ Each program runs in its own Firecracker microVM: 1 vCPU, 500 MB RAM, 15 s limit
 5. In Discord: `c!channel` in the counting channel, then count from 1. `c!help` lists everything.
 
 Change `PREFIX` in `.env` if the original counting bot is in the same server, since it also uses `c!`.
+Set `SCOREBOARD_ENABLED=false` in `.env` to remove `cs`, `lb`, `tlb` and `ulb`, which only make sense with several servers.
 Logs: `journalctl -u counting-bot -f`. Data: `counting.db`.
 
 ## How code runs
