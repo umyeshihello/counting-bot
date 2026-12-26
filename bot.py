@@ -23,7 +23,7 @@ SCOREBOARD_ENABLED = os.environ.get("SCOREBOARD_ENABLED", "true").strip().lower(
 SCOREBOARD = ("cs", "lb", "tlb", "ulb")
 NOBODY = discord.AllowedMentions.none()
 DURATION = re.compile(r"([0-9]{1,5})([smhd])")
-ERROR_SECS = 60  # how long the "Show error" button stays up
+ERROR_SECS = 60  # how long an error in someone's code stays in the channel
 UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 HELP = """**Count up from 1, one number per message. Nobody may go twice in a row.**
@@ -34,7 +34,7 @@ A mistake resets the count to 0.
 One-liners: `py: print(3+4)`, `js: console.log(3+4)`, `$ echo $((3+4))`
 A whole message that is a \\`\\`\\`py, \\`\\`\\`js or \\`\\`\\`bash block
 Code must print just a number or maths, like `log10(100)`, and exit 0.
-\N{WARNING SIGN}\ufe0f means it wasn't counted. If it was code, press **Show error** to see why.
+\N{WARNING SIGN}\ufe0f means it wasn't counted. If your code failed, its error is shown for a minute.
 Each run gets a new VM: 1 core, 500 MB, 15 s, internet.
 
 **Commands** (`{p}` or `/`)
@@ -68,42 +68,6 @@ def describe(r: Result) -> str:
     if len(parts) == 1:
         parts.append("(no output)")
     return "\n".join(parts)
-
-
-def why(result: Result | Exception) -> str:
-    """Why a program wasn't counted, for its author."""
-    if isinstance(result, Busy):
-        return str(result)
-    if isinstance(result, Exception):
-        return "The VM couldn't run that. Try again."
-    if result.timed_out:
-        reason = "it took too long"
-    elif result.exit != 0:
-        reason = "it failed"
-    elif result.truncated:
-        reason = "it printed too much"
-    else:
-        reason = "it must print just one whole number"
-    return f"Not counted: {reason}.\n{describe(result)}"
-
-
-class ErrorView(discord.ui.View):
-    """Discord only allows ephemeral messages in reply to an interaction, so the author presses a button for theirs."""
-
-    def __init__(self, uid: int, text: str) -> None:
-        super().__init__(timeout=ERROR_SECS)
-        self.uid, self.text = uid, text
-
-    @discord.ui.button(label="Show error", style=discord.ButtonStyle.secondary)
-    async def show(self, interaction: discord.Interaction, _button: discord.ui.Button[ErrorView]) -> None:
-        if interaction.user.id != self.uid:
-            await interaction.response.send_message("Only the person who ran it can see this.", ephemeral=True)
-            return
-        await interaction.response.send_message(self.text[:2000], ephemeral=True, allowed_mentions=NOBODY, suppress_embeds=True)
-        self.stop()
-        if interaction.message:
-            with contextlib.suppress(discord.HTTPException):
-                await interaction.message.delete()
 
 
 def prefix(_bot: commands.Bot, message: discord.Message) -> str:
@@ -192,19 +156,18 @@ class CountingBot(commands.Bot):
         if isinstance(result, SandboxError):
             log.error("sandbox: %s", result)
         await self.react(message, "\N{WARNING SIGN}\ufe0f")  # not counted, and the count is safe
-        if result:
-            await self.offer_error(message, result)
 
     async def announce(self, message: discord.Message, guild: discord.Guild, o: Outcome,
                        result: Result | None, number: int | None) -> None:
-        """React to every outcome, but only reply to a mistake or failed code."""
+        """React to every outcome, but only reply to a mistake or to code that failed."""
         me, extra = message.author.mention, ""
         if result:
             extra = f"\nYour code's answer was **{number}**." if number is not None else "\n" + describe(result)
         if o.kind == "ignored":
             if result:
                 await self.react(message, "\N{WARNING SIGN}\ufe0f")
-                await self.offer_error(message, result)
+                if result.timed_out or result.exit != 0:
+                    await self.say(message, describe(result), delete_after=ERROR_SECS)
         elif o.kind == "ok":
             await self.react(message, "\N{BALLOT BOX WITH CHECK}\ufe0f" if o.record else "\N{WHITE HEAVY CHECK MARK}")
             if o.count == 100:
@@ -228,19 +191,12 @@ class CountingBot(commands.Bot):
             with contextlib.suppress(discord.HTTPException):
                 await message.remove_reaction(emoji, self.user)
 
-    async def say(self, message: discord.Message, text: str) -> None:
+    async def say(self, message: discord.Message, text: str, delete_after: float | None = None) -> None:
         try:
-            await message.channel.send(text[:2000], allowed_mentions=NOBODY, suppress_embeds=True,
-                                       reference=message.to_reference(fail_if_not_exists=False))
-        except discord.HTTPException as e:
-            log.warning("send failed: %s", e)
-
-    async def offer_error(self, message: discord.Message, result: Result | Exception) -> None:
-        """A short-lived button that shows the author, and only them, what went wrong."""
-        try:
-            await message.channel.send("Your code wasn't counted.", view=ErrorView(message.author.id, why(result)),
-                                       delete_after=ERROR_SECS, silent=True, allowed_mentions=NOBODY,
-                                       reference=message.to_reference(fail_if_not_exists=False))
+            sent = await message.channel.send(text[:2000], allowed_mentions=NOBODY, suppress_embeds=True,
+                                              reference=message.to_reference(fail_if_not_exists=False))
+            if delete_after is not None:
+                await sent.delete(delay=delete_after)  # returns at once
         except discord.HTTPException as e:
             log.warning("send failed: %s", e)
 

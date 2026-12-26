@@ -17,7 +17,7 @@ Logs: `journalctl -u counting-bot -f`. Data: `counting.db`.
 ## How code runs
 - At startup the bot boots one clean VM per slot and snapshots it. Each program gets a fresh restore, which is killed afterwards.
 - There is no non-VM fallback. If a VM fails, the message isn't counted and nothing resets.
-- When code fails, the bot posts a **Show error** button for 60 seconds. Pressing it shows the author the error privately. Discord doesn't allow ephemeral replies to ordinary messages, so the button is needed.
+- When code in the counting channel fails or times out, the bot posts the error and deletes it after 60 seconds.
 - `calc` and maths messages use a small bounded parser in `maths.py`. User text is never executed as code: the JIT only sees parsed arithmetic. So they don't need a VM.
 - Two VMs run at once (`SLOTS` in `sandbox.py`, and the count passed to `network.sh`). Others queue. One program per user at a time.
 - Results settle in message order, so a slow program can't be overtaken by a later message.

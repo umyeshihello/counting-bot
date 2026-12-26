@@ -12,7 +12,7 @@ import discord
 import pytest
 
 import maths
-from bot import CountingBot, ErrorView, describe, why
+from bot import CountingBot, describe
 from game import Game, Outcome, Settings, output_number, parse_code, parse_number
 from sandbox import Result, Sandbox, SandboxError
 
@@ -156,6 +156,10 @@ class FakeVM(Sandbox):
         await asyncio.sleep(float(delay))
         if out == "boom":
             raise SandboxError("x")
+        if out == "fail":
+            return Result("", "NameError: x", 1, False, False)
+        if out == "slow":
+            return Result("", "", -9, True, False)
         return Result(out, "", 0, False, False, 60, 5)
 
 
@@ -204,41 +208,27 @@ def said(m: MagicMock) -> str:
     return "\n".join(c.args[0] for c in m.channel.send.call_args_list)
 
 
-def offered(m: MagicMock) -> ErrorView:
-    """The one error button posted in reply to a message."""
-    m.channel.send.assert_awaited_once()
-    kwargs = m.channel.send.call_args.kwargs
-    assert kwargs["delete_after"] == 60
-    view = kwargs["view"]
-    assert isinstance(view, ErrorView)
-    return view
-
-
-async def test_error_is_ephemeral_and_only_for_the_author(bot: FakeBot) -> None:
-    m = msg(bot, 2, "py: 0|hello")
+@pytest.mark.parametrize(("text", "error"), [
+    ("py: 0|fail", "NameError"), ("py: 0|slow", "timed out"),
+    ("py: 0|hello", None), ("py: 0|boom", None), ("hello", None)])
+async def test_only_errors_in_code_are_shown_and_then_deleted(bot: FakeBot, text: str, error: str | None) -> None:
+    m = msg(bot, 2, text)
     await bot.on_message(m)
-    view = offered(m)
-    for uid, want in ((3, "Only the person"), (2, "hello")):
-        i = MagicMock(spec=discord.Interaction, user=NS(id=uid), message=MagicMock(spec=discord.Message))
-        i.response = MagicMock(spec=discord.InteractionResponse)
-        await view.show.callback(i)
-        call = i.response.send_message.call_args
-        assert want in call.args[0] and call.kwargs["ephemeral"] is True
-        assert i.message.delete.await_count == (uid == 2)
+    if error:
+        m.channel.send.assert_awaited_once()
+        assert error in said(m)
+        m.channel.send.return_value.delete.assert_awaited_once_with(delay=60)
+    else:
+        m.channel.send.assert_not_awaited()
+    assert reactions(m) == ([] if text == "hello" else [WARNING])
 
 
-async def test_plain_chat_gets_no_error(bot: FakeBot) -> None:
-    m = msg(bot, 2, "hello")
+async def test_replies_to_mistakes_stay(bot: FakeBot) -> None:
+    await bot.on_message(msg(bot, 1, "1"))
+    m = msg(bot, 2, "py: 0|7")
     await bot.on_message(m)
-    m.channel.send.assert_not_awaited()
-
-
-def test_error_reasons() -> None:
-    assert "too long" in why(Result("", "", 0, True, False))
-    assert "failed" in (text := why(Result("", "NameError: x", 1, False, False))) and "NameError: x" in text
-    assert "too much" in why(Result("1", "", 0, False, True))
-    assert "one whole number" in why(Result("hi", "", 0, False, False))
-    assert "VM" in why(SandboxError("secret path")) and "secret" not in why(SandboxError("secret path"))
+    assert "RUINED" in said(m)
+    m.channel.send.return_value.delete.assert_not_awaited()
 
 
 async def test_slow_code_settles_in_message_order(bot: FakeBot, game: Game) -> None:
@@ -262,7 +252,7 @@ async def test_vm_failure_and_bad_output_never_ruin(bot: FakeBot, game: Game) ->
     for text in ("py: 0|boom", "py: 0|hello"):
         m = msg(bot, 2, text)
         await bot.on_message(m)
-        assert offered(m) and reactions(m) == [WARNING] and (await game.guild(1))["count"] == 1
+        assert said(m) == "" and reactions(m) == [WARNING] and (await game.guild(1))["count"] == 1
     await game.set(1, numbersonly=1)
     await bot.on_message(msg(bot, 2, "py: 0|boom"))
     assert (await game.guild(1))["count"] == 1
@@ -288,7 +278,7 @@ async def test_code_may_print_maths(bot: FakeBot, game: Game) -> None:
 async def test_one_program_per_user(bot: FakeBot, game: Game) -> None:
     a, b = msg(bot, 1, "py: 0.2|1"), msg(bot, 1, "py: 0|2")
     await asyncio.gather(bot.on_message(a), bot.on_message(b))
-    assert "already" in offered(b).text and reactions(b) == [WARNING] and (await game.guild(1))["count"] == 1 and not bot.running
+    assert said(b) == "" and reactions(b) == [WARNING] and (await game.guild(1))["count"] == 1 and not bot.running
 
 
 async def test_other_channels_and_disabled_code(bot: FakeBot, game: Game) -> None:
