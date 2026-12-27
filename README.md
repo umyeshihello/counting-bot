@@ -29,7 +29,7 @@ Operators: `x+y` `x-y` `-x` `x*y` `x/y` `x//y` `x%y` `x^y` (or `**`) `x!` and br
 
 - Rounding: `abs` `ceil` `floor` `round` `sign` `trunc`
 - Roots, powers and logs: `sqrt` `cbrt` `hypot(x,y)` `pow(x,y)` `exp` `expm1` `ln` and `log` (both natural) `log2` to `log10` `log1p`
-- Whole numbers: `fact` `fib` `gcd(x,y)` `lcm(x,y)`
+- Whole numbers: `fact` `fib` `gcd(x,y)` `lcm(x,y)`. These and `%` round their inputs first, like the original bot: `5.5%2` is `6%2`
 - Trigonometry, in radians: `sin` `cos` `tan` `asin` `acos` `atan` `atan2(y,x)` `radians` and `sinh` `cosh` `tanh` `asinh` `acosh` `atanh`
 - Other: `gamma` `lgamma` `min(x,y)` `max(x,y)`
 
@@ -51,7 +51,7 @@ expression. The second time, it notes which results are whole numbers, fractions
 
 The code is a real Python builtin that takes and returns ints. It is looked up by the text minus its numbers, so `3+4` and
 `8+9` share code and repeated shapes skip the parser. Guards check every assumption, and if one fails the interpreter
-answers, so native code never changes a result. `lgamma`, non-integer `gamma`, `//` and `%` on irrational numbers,
+answers, so native code never changes a result. `lgamma`, non-integer `gamma`, negative `fib`, `//` on irrational numbers,
 `min`/`max` of a rational and an irrational number, and anything over 64 bits are always interpreted.
 
 See the optimized IR and machine code with `.venv/bin/python jit.py '2^3-1'`.

@@ -452,9 +452,8 @@ class Compiler:
         return self.g.fbin("fdiv", self.g.to_float(v.n), self.g.to_float(v.d))
 
     def integer(self, v: Value) -> Ins:
-        if not isinstance(v, Exact) or v.d.hi != 1:
-            raise Unsupported("needs a whole number")
-        return v.n
+        """The operand rounded to a whole number, like maths.integer()"""
+        return self.fraction(self.op_round("i", v)).n
 
     @staticmethod
     def fraction(v: Value) -> Exact:
@@ -523,10 +522,10 @@ class Compiler:
         return self.whole(self.floor_div(*self.positive(*self.cross(self.fraction(a), self.fraction(b))))[0])
 
     def op_mod(self, k: str, a: Value, b: Value) -> Value:
-        g, a, b = self.g, self.fraction(a), self.fraction(b)
-        p, q = self.cross(a, b)
+        g = self.g
+        p, q = self.cross(self.whole(self.integer(a)), self.whole(self.integer(b)))
         rest = self.floor_div(*self.positive(p, q))[1]
-        return self.reduced(g.select("lt", q, g.num(0), g.neg(rest), rest), g.mul(a.d, b.d), k)
+        return self.whole(g.select("lt", q, g.num(0), g.neg(rest), rest))
 
     def op_pow(self, k: str, a: Value, e: Value) -> Value:
         g = self.g
@@ -585,7 +584,9 @@ class Compiler:
         return self.whole(self.g.table(FACTORIALS, self.integer(v)))
 
     def op_gamma(self, k: str, v: Value) -> Value:
-        return self.whole(self.g.table(FACTORIALS, self.g.sub(self.integer(v), self.g.num(1))))
+        if not isinstance(v, Exact) or v.d.hi != 1:
+            raise Unsupported("gamma of a fraction")
+        return self.whole(self.g.table(FACTORIALS, self.g.sub(v.n, self.g.num(1))))
 
     def op_fib(self, k: str, v: Value) -> Value:
         return self.whole(self.g.table(FIBS, self.integer(v)))
@@ -596,8 +597,8 @@ class Compiler:
 
     def op_lcm(self, k: str, a: Value, b: Value) -> Value:
         g = self.g
-        x, y = g.abs(self.integer(a)), g.abs(self.integer(b))
-        c = g.gcd(x, y)
+        x, y = self.integer(a), self.integer(b)
+        c = g.gcd(g.abs(x), g.abs(y))
         g.guard("ne", c, g.num(0))
         return self.whole(g.mul(g.divrem(x, c)[0], y))
 

@@ -53,8 +53,8 @@ def test_functions(text: str, want: float) -> None:
     assert got == want if isinstance(want, int) else math.isclose(got, want, rel_tol=1e-12)
 
 
-@pytest.mark.parametrize("text", ["acos(2)", "acosh(0)", "atanh(1)", "fact(-1)", "fact(1.5)", "fib(-1)", "fib(99999)", "fib(0.5)",
-    "gamma(0)", "gamma(-1)", "gamma(5000)", "exp(9999)", "ln(0)", "log5(-1)", "log1p(-1)", "gcd(1.5,2)", "lcm(1,0.5)", "7%0",
+@pytest.mark.parametrize("text", ["acos(2)", "acosh(0)", "atanh(1)", "fact(-1)", "fact(2000)", "fib(99999)", "fib(-99999)",
+    "gamma(0)", "gamma(-1)", "gamma(5000)", "exp(9999)", "ln(0)", "log5(-1)", "log1p(-1)", "7%0", "7%0.4", "(-8)^(1/3)",
     "hypot(3)", "sin(1,2)", "sin()", "log11(5)", "sin"])
 def test_bad_function_calls(text: str) -> None:
     with pytest.raises(maths.MathError):
@@ -63,7 +63,7 @@ def test_bad_function_calls(text: str) -> None:
 
 @pytest.mark.parametrize(("text", "value"), [
     ("3.42394823984", 3), ("2.5", 3), ("2.4999", 2), ("3.5", 4), ("-2.5", -3), ("10/3", 3), ("sqrt(10)", 3), ("0.4", 0),
-    ("e", 3), (" E ", 3), ("pi", 3), ("tau", 6), ("phi", 2), ("e+1", 4), ("2*pi", 6), ("ee", None), ("e!", None),
+    ("e", 3), (" E ", 3), ("pi", 3), ("tau", 6), ("phi", 2), ("e+1", 4), ("2*pi", 6), ("ee", None), ("e!", 6),
     ("3.4.5", None)])
 def test_decimals_are_rounded(text: str, value: int | None) -> None:
     assert parse_number(text) == value

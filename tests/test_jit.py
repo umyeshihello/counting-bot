@@ -233,3 +233,20 @@ def test_log_is_natural_like_the_original_bot() -> None:
     for _ in range(jit.HOT + 1):
         assert abs(maths.evaluate(text) - 4.1) < 1e-9 and abs(maths.evaluate(text, False) - 4.1) < 1e-9
     assert native("log(e^2)") == 2
+
+
+@pytest.mark.parametrize(("text", "want"), [
+    ("-2^2", -4), ("2^3^2", 512), ("0^0^0", 0), ("-7%3", 2), ("7%-3", -2), ("5.5%2", 0), ("round(2.5)", 3), ("round(-2.5)", -3),
+    ("trunc(-2.7)", -2), ("fib(0)", 0), ("fib(1)", 1), ("fib(2.5)", 2), ("fib(-6)", -8), ("fact(2.5)", 6), ("gcd(-12,18)", 6),
+    ("gcd(1.5,2)", 2), ("lcm(-4,6)", -12)])
+def test_parity_with_the_original_bot(text: str, want: int) -> None:
+    """Results observed from the original counting bot."""
+    for _ in range(jit.HOT + 1):
+        assert maths.evaluate(text) == maths.evaluate(text, False) == want
+
+
+def test_whole_number_operations_round_natively() -> None:
+    for text, want in (("5.5%2", 0), ("pi%2", 1), ("fact(e)", 6), ("gcd(5.5,pi*3)", 3), ("lcm(-4,5.5)", -12), ("fib(9.5)", 55)):
+        assert native(text) == want, text
+    for text in ("fib(-6)", "fib(-5)", "gamma(4.5)", "gamma(pi)", "lcm(0,5)", "lcm(-4,-6)", "(-5.5)%2", "5%(-2.5)", "gamma(8/2)"):
+        same(text)

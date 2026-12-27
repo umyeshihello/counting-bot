@@ -36,9 +36,8 @@ def norm(v: Number) -> Number:
 
 
 def integer(v: Number) -> int:
-    if isinstance(v, float) or v.denominator != 1:
-        raise MathError("needs a whole number")
-    return v.numerator
+    """What fact, fib, gcd, lcm and % do to their operands, like the original bot."""
+    return round_half_up(v)
 
 
 def power(a: Number, b: Number) -> Number:
@@ -97,12 +96,12 @@ def log(base: float) -> Function:
 
 def fib(v: Number) -> int:
     n = integer(v)
-    if not 0 <= n <= 14000:
+    if abs(n) > 14000:
         raise MathError("fib out of range")
     a, b = 0, 1
-    for _ in range(n):
+    for _ in range(abs(n)):
         a, b = b, a + b
-    return a
+    return -a if n < 0 and n % 2 == 0 else a
 
 
 def gamma(v: Number) -> Number:
@@ -126,7 +125,13 @@ def gcd(a: Number, b: Number) -> int:
 
 
 def lcm(a: Number, b: Number) -> int:
-    return math.lcm(integer(a), integer(b))
+    """Negative if exactly one operand is."""
+    x, y = integer(a), integer(b)
+    return x // math.gcd(x, y) * y if x and y else 0
+
+
+def mod(a: Number, b: Number) -> int:
+    return integer(a) % integer(b)
 
 
 def hypot(a: Number, b: Number) -> Number:
@@ -143,7 +148,7 @@ FUNCS2: dict[str, Function] = {"atan2": math.atan2, "gcd": gcd, "hypot": hypot, 
 CONSTS = {"pi": math.pi, "e": math.e, "tau": math.tau, "phi": (1 + math.sqrt(5)) / 2}
 
 OPS: dict[str, Function] = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv,
-                            "//": operator.floordiv, "%": operator.mod, "^": power, **FUNCS, **FUNCS2}
+                            "//": operator.floordiv, "%": mod, "^": power, **FUNCS, **FUNCS2}
 SYMBOLS = str.maketrans({"\N{MULTIPLICATION SIGN}": "*", "\N{DIVISION SIGN}": "/", "\N{MINUS SIGN}": "-"})
 ALIASES = {"**": "^", "pow": "^", "factorial": "fact"}
 
