@@ -13,7 +13,7 @@ import pytest
 
 import maths
 from bot import CountingBot, describe
-from game import Game, Outcome, Settings, output_number, parse_code, parse_number
+from game import Game, Outcome, Settings, message_number, output_number, parse_code, parse_number
 from sandbox import Result, Sandbox, SandboxError
 
 ids = itertools.count(1000)
@@ -68,7 +68,16 @@ def test_decimals_are_rounded(text: str, value: int | None) -> None:
     assert parse_number(text) == value
 
 
+@pytest.mark.parametrize(("text", "value"), [
+    ("1 hello", 1), ("1 + 2", 1), ("1+2", 3), ("1+2 hello", 3), ("eeeeee hello", None), ("e lksjdflsdkjfsdklfj", 3),
+    ("  3.42 (nice) ", 3), ("1\nhello", 1), ("hello 1", None), ("1hello", None), ("(1 + 2) * 9", 3), ("gcd(12, 18) yes", 6),
+    ("(1 + 2", None), ("1 )(", 1), (") 1", None), ("", None), ("7 " + "x" * 1900, 7)])
+def test_only_the_start_of_a_message_counts(text: str, value: int | None) -> None:
+    assert message_number(text) == value
+
+
 def test_maths_can_be_disabled() -> None:
+    assert message_number("1 + 2", False) == 1 and message_number("1+2 hi", False) is None
     assert parse_number("e", False) is None and parse_number("3.42", False) == 3
     assert parse_number("5", False) == 5 and parse_number("4+1", False) is None
 
@@ -257,7 +266,7 @@ async def test_a_burst_is_counted_in_order(bot: FakeBot, game: Game) -> None:
 
 
 async def test_decimals_count(bot: FakeBot, game: Game) -> None:
-    for uid, text in enumerate(("1", "2", "e", "4.2", "py: 0|15/3.1", "3.42394823984*2-1"), 1):
+    for uid, text in enumerate(("1 hello", "2 + 9", "e lol", "4.2", "py: 0|15/3.1", "3.42394823984*2-1"), 1):
         await bot.on_message(msg(bot, uid, text))
     assert (await game.guild(1))["count"] == 6
 
@@ -305,7 +314,8 @@ async def test_other_channels_and_disabled_code(bot: FakeBot, game: Game) -> Non
 
 async def test_every_command(bot: FakeBot, game: Game) -> None:
     await bot.on_message(msg(bot, 1, "1"))
-    for text, want in {"help": "15 s", "calc 2^10": "1024", "calc 1/0": "Can't", "py 0|hey": "hey", "bash ```sh\n0|yo\n```": "yo",
+    for text, want in {"help": "15 s", "calc 2^10": "1024", "calc 1/0": "Can't", "calc 10/3": "3.33333333333",
+                       "calc e": "2.71828182846", "calc 1 + 2": "**3**", "py 0|hey": "hey", "bash ```sh\n0|yo\n```": "yo",
                        "js 0|hi": "hi", "node 0|ho": "ho",
                        "cs": "Current", "lb": "High", "tlb": "Total", "ulb": "<@1>", "slb 1": "<@1>", "user": "100.00%",
                        "server": "High score", "stats": "VMs", "py 0|boom": "VM couldn't"}.items():

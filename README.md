@@ -34,7 +34,9 @@ Operators: `x+y` `x-y` `-x` `x*y` `x/y` `x//y` `x%y` `x^y` (or `**`) `x!` and br
 - Other: `gamma` `lgamma` `min(x,y)` `max(x,y)`
 
 When counting, any decimal is rounded to the nearest whole number: `3.42`, `10/3` and `e` all count as 3.
-`calc` shows the exact value.
+`calc` still shows the decimals.
+
+Only the start of a message counts, up to the first space outside brackets: `1 hello` and `1 + 2` are 1, `1+2` and `(1 + 2)` are 3.
 
 Halves round away from zero, and `%` takes the sign of the divisor.
 

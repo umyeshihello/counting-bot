@@ -50,8 +50,18 @@ def parse_code(text: str) -> tuple[str, str] | None:
     return (lang, src) if lang and src.strip() else None
 
 
+def message_number(text: str, allow_maths: bool = True) -> int | None:
+    """The number a message starts with, else None. It ends at the first space outside brackets: "1 + 2" is 1."""
+    text, depth = text.strip(), 0
+    for i, c in enumerate(text):
+        depth += (c == "(") - (c == ")")
+        if c.isspace() and depth <= 0:
+            return parse_number(text[:i], allow_maths)
+    return parse_number(text, allow_maths)
+
+
 def parse_number(text: str, allow_maths: bool = True) -> int | None:
-    """The number a message stands for, rounded to the nearest whole number, else None."""
+    """The number a whole text stands for, rounded to the nearest whole number, else None."""
     text = text.strip()
     if not allow_maths and not PLAIN.fullmatch(text):
         return None

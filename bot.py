@@ -13,7 +13,7 @@ import discord
 from discord.ext import commands, tasks
 
 import maths
-from game import Game, Outcome, output_number, parse_code, parse_number
+from game import Game, Outcome, message_number, output_number, parse_code
 from sandbox import Result, Sandbox, SandboxError
 
 log = logging.getLogger("counting")
@@ -32,6 +32,7 @@ A mistake resets the count to 0.
 **Ways to count**
 `7` or maths: `3!+1`, `sqrt(49)`, `fib(6)-1` (functions are listed in the README)
 Decimals are rounded to the nearest whole number: `3.42`, `10/3` and `e` all count as 3
+Anything after a space is ignored: `1 hello` and `1 + 2` are 1, but `1+2` is 3
 One-liners: `py: print(3+4)`, `js: console.log(3+4)`, `$ echo $((3+4))`
 A whole message that is a \\`\\`\\`py, \\`\\`\\`js or \\`\\`\\`bash block
 Code must print just a number or maths, like `log10(100)`, and exit 0.
@@ -147,7 +148,7 @@ class CountingBot(commands.Bot):
                 return
             outcome = number = None
             if not isinstance(result, Exception):
-                number = output_number(result, settings.maths) if result else parse_number(message.content, settings.maths)
+                number = output_number(result, settings.maths) if result else message_number(message.content, settings.maths)
                 outcome = await self.game.play(gid, uid, number, message.id)
         if task:
             await self.unreact(message, "\N{HOURGLASS WITH FLOWING SAND}")
