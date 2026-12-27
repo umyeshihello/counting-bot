@@ -70,7 +70,8 @@ def test_decimals_are_rounded(text: str, value: int | None) -> None:
 
 @pytest.mark.parametrize(("text", "value"), [
     ("1 hello", 1), ("1 + 2", 1), ("1+2", 3), ("1+2 hello", 3), ("eeeeee hello", None), ("e lksjdflsdkjfsdklfj", 3),
-    ("  3.42 (nice) ", 3), ("1\nhello", 1), ("hello 1", None), ("1hello", None), ("(1 + 2) * 9", 3), ("gcd(12, 18) yes", 6),
+    ("  3.42 (nice) ", 3), ("1\nhello", 1), ("hello 1", None), ("1hello", None), ("(1 + 2)", None), ("gcd(12, 18)", None),
+    ("gcd(12,18) yes", 6),
     ("(1 + 2", None), ("1 )(", 1), (") 1", None), ("", None), ("7 " + "x" * 1900, 7)])
 def test_only_the_start_of_a_message_counts(text: str, value: int | None) -> None:
     assert message_number(text) == value

@@ -51,13 +51,9 @@ def parse_code(text: str) -> tuple[str, str] | None:
 
 
 def message_number(text: str, allow_maths: bool = True) -> int | None:
-    """The number a message starts with, else None. It ends at the first space outside brackets: "1 + 2" is 1."""
-    text, depth = text.strip(), 0
-    for i, c in enumerate(text):
-        depth += (c == "(") - (c == ")")
-        if c.isspace() and depth <= 0:
-            return parse_number(text[:i], allow_maths)
-    return parse_number(text, allow_maths)
+    """The number a message starts with, else None. It ends at the first space: "1 + 2" is 1."""
+    words = text.split(maxsplit=1)
+    return parse_number(words[0], allow_maths) if words else None
 
 
 def parse_number(text: str, allow_maths: bool = True) -> int | None:
