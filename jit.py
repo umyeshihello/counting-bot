@@ -670,7 +670,7 @@ def _log(base: float) -> Callable[[Compiler, str, Value], Value]:
     return lambda self, k, v: self.log_base(k, v, base)
 
 
-METHODS |= {"ln": _log(math.e), "log": _log(10)} | {f"log{n}": _log(n) for n in range(3, 11)}
+METHODS |= {"ln": _log(math.e), "log": _log(math.e)} | {f"log{n}": _log(n) for n in range(3, 11)}
 
 
 # ---------------------------------------------------------------- registers and machine code

@@ -22,7 +22,7 @@ ids = itertools.count(1000)
 @pytest.mark.parametrize(("text", "value"), [
     ("1", 1), (" 12 ", 12), ("1+1", 2), ("2^3-1", 7), ("2**3", 8), ("-2^2", -4), ("2^-1*4", 2), ("3!+1", 7),
     ("sqrt(49)", 7), ("10/4", 3), ("10/5", 2), ("0.1+0.2", 0), ("0.1*30", 3), ("7//2", 3), ("7%4", 3),
-    ("0x10", 16), ("(1+2)*3", 9), ("log(1000)", 3), ("gcd(12,18)", 6), ("6\N{MULTIPLICATION SIGN}7", 42),
+    ("0x10", 16), ("(1+2)*3", 9), ("log(e^3)", 3), ("gcd(12,18)", 6), ("6\N{MULTIPLICATION SIGN}7", 42),
     ("sin(pi/2)", 1), ("2^3^2", 512),
     ("hello", None), ("", None), ("5 people", None), ("1/0", None), ("9^9^9^9", None), ("9999!", None),
     ("(" * 150, None), ("2^0.5", 1), ("(-8)^0.5", None), ("0^-1", None), ("<@123>", None), ("1 2", None),
@@ -41,7 +41,8 @@ def test_numbers(text: str, value: int | None) -> None:
     ("fact(5)", 120), ("fib(0)", 0), ("fib(1)", 1), ("fib(10)", 55), ("fib(100)", 354224848179261915075),
     ("floor(-2.1)", -3), ("gamma(5)", 24), ("gamma(0.5)", math.sqrt(math.pi)), ("gcd(12,18)", 6), ("hypot(3,4)", 5),
     ("hypot(1,1)", math.sqrt(2)), ("lcm(4,6)", 12), ("lgamma(10.5)", math.lgamma(10.5)), ("ln(e)", 1), ("ln(10)", math.log(10)),
-    ("log(100)", 2), *[(f"log{n}({n}^7)", 7) for n in range(2, 11)], ("log7(5)", math.log(5, 7)), ("log2(2^5000)", 5000),
+    ("log(100)", math.log(100)), ("log10(100)", 2), *[(f"log{n}({n}^7)", 7) for n in range(2, 11)], ("log7(5)", math.log(5, 7)),
+    ("log2(2^5000)", 5000),
     ("log1p(2)", math.log1p(2)), ("radians(90)", math.pi / 2), ("round(2.5)", 3), ("round(-2.5)", -3), ("round(2.4)", 2),
     ("sign(-9)", -1), ("sign(0)", 0), ("sign(pi)", 1), ("sin(2)", math.sin(2)), ("sinh(2)", math.sinh(2)), ("sqrt(144)", 12),
     ("tan(2)", math.tan(2)), ("tanh(0.5)", math.tanh(.5)), ("trunc(-2.9)", -2), ("7+2", 9), ("7-9", -2), ("-3", -3),

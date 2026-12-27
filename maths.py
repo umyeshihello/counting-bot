@@ -138,7 +138,7 @@ FUNCS: dict[str, Function] = {name: getattr(math, name) for name in (
     "radians", "sin", "sinh", "tan", "tanh", "trunc")}
 FUNCS |= {f"log{n}": log(n) for n in range(2, 11)}
 FUNCS |= {"abs": abs, "cbrt": cbrt, "fact": factorial, "factorial": factorial, "fib": fib, "gamma": gamma,
-          "ln": log(math.e), "log": log(10), "round": round_half_up, "sign": sign, "sqrt": sqrt}
+          "ln": log(math.e), "log": log(math.e), "round": round_half_up, "sign": sign, "sqrt": sqrt}
 FUNCS2: dict[str, Function] = {"atan2": math.atan2, "gcd": gcd, "hypot": hypot, "lcm": lcm, "max": max, "min": min, "pow": power}
 CONSTS = {"pi": math.pi, "e": math.e, "tau": math.tau, "phi": (1 + math.sqrt(5)) / 2}
 

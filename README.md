@@ -28,7 +28,7 @@ Logs: `journalctl -u counting-bot -f`. Data: `counting.db`.
 Operators: `x+y` `x-y` `-x` `x*y` `x/y` `x//y` `x%y` `x^y` (or `**`) `x!` and brackets. Constants: `pi` `e` `tau` `phi`. Powers group from the right, so `0^0` is 1 and `0^0^0` is `0^(0^0)` = 0.
 
 - Rounding: `abs` `ceil` `floor` `round` `sign` `trunc`
-- Roots, powers and logs: `sqrt` `cbrt` `hypot(x,y)` `pow(x,y)` `exp` `expm1` `ln` `log` (base 10) `log2` to `log10` `log1p`
+- Roots, powers and logs: `sqrt` `cbrt` `hypot(x,y)` `pow(x,y)` `exp` `expm1` `ln` and `log` (both natural) `log2` to `log10` `log1p`
 - Whole numbers: `fact` `fib` `gcd(x,y)` `lcm(x,y)`
 - Trigonometry, in radians: `sin` `cos` `tan` `asin` `acos` `atan` `atan2(y,x)` `radians` and `sinh` `cosh` `tanh` `asinh` `acosh` `atanh`
 - Other: `gamma` `lgamma` `min(x,y)` `max(x,y)`

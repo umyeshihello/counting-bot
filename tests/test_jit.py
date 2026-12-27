@@ -226,3 +226,10 @@ def test_command_line_shows_the_code() -> None:
     out = subprocess.run([sys.executable, "jit.py", "3+4*2"], capture_output=True, text=True, check=True,
                          cwd=Path(jit.__file__).parent).stdout
     assert "v0 = mul!" in out and "bytes:" in out
+
+
+def test_log_is_natural_like_the_original_bot() -> None:
+    text = "log(exp(sqrt(4)))/(66%5)+(tan(atan2(7,2))+exp(lgamma(5))*(4*(-7/480)))"
+    for _ in range(jit.HOT + 1):
+        assert abs(maths.evaluate(text) - 4.1) < 1e-9 and abs(maths.evaluate(text, False) - 4.1) < 1e-9
+    assert native("log(e^2)") == 2
