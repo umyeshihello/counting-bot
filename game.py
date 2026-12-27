@@ -31,7 +31,7 @@ LANGS = {"py": "python", "python": "python", "python3": "python",
          "js": "node", "javascript": "node", "node": "node", "nodejs": "node"}
 FENCE = re.compile(r"```([a-z0-9]+)[ \t]*\n(.*?)\n?```", re.S | re.I)
 INLINE = re.compile(r"(py|python|bash|sh|js|node):\s*(.+)", re.S | re.I)
-CODE_INT = re.compile(r"([+-]?[0-9]{1,30})(?:\.0+)?")
+PLAIN = re.compile(r"[+-]?[0-9]{1,100}(\.[0-9]{1,99})?")
 
 
 def parse_code(text: str) -> tuple[str, str] | None:
@@ -51,26 +51,22 @@ def parse_code(text: str) -> tuple[str, str] | None:
 
 
 def parse_number(text: str, allow_maths: bool = True) -> int | None:
-    """The integer a message stands for, else None."""
+    """The number a message stands for, rounded to the nearest whole number, else None."""
     text = text.strip()
-    if not allow_maths and not re.fullmatch(r"[0-9]{1,200}", text):
+    if not allow_maths and not PLAIN.fullmatch(text):
         return None
-    if (constant := maths.CONSTS.get(text.lower())) is not None:
-        return round(constant)  # only when sent alone: e counts as 3, but e+1 is not whole
     try:
-        return maths.as_int(maths.evaluate(text))
+        return maths.round_half_up(maths.evaluate(text))
     except maths.MathError:
         return None
 
 
 def output_number(result: Result, allow_maths: bool = True) -> int | None:
-    """The integer a program counted, else None. It may print maths, such as log10(100)."""
+    """The number a program counted, else None. It may print maths, such as log10(100)."""
     text = result.stdout.strip()
     if result.timed_out or result.exit != 0 or result.truncated or "\n" in text:
         return None
-    if m := CODE_INT.fullmatch(text):
-        return int(m[1])
-    return parse_number(text) if allow_maths else None
+    return parse_number(text, allow_maths)
 
 
 @dataclass

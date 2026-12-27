@@ -99,7 +99,7 @@ def test_every_operation_really_runs_natively() -> None:
     ("0^0^0^0", 1), ("phi^2-phi", 1), ("PHI*2-sqrt(5)", 1), ("tau/pi", 2), ("ln(e)", 1), ("floor(pi)", 3), ("floor(e)", 2),
     ("floor(tau)", 6), ("floor(phi)", 1)])
 def test_constants_and_zero_powers(text: str, want: int) -> None:
-    assert maths.as_int(maths.evaluate(text, False)) == maths.as_int(maths.evaluate(text)) == native(text) == want
+    assert maths.evaluate(text, False) == maths.evaluate(text) == native(text) == want
 
 
 def test_traces_are_reused_with_other_numbers() -> None:

@@ -284,9 +284,5 @@ def evaluate(text: str, native: bool = True) -> Number:
         raise MathError(str(e)[:100] or "cannot evaluate") from e
 
 
-def as_int(v: Number) -> int | None:
-    return v if isinstance(v, int) else None
-
-
 def show(v: Number) -> str:
     return str(v) if isinstance(v, int) else f"{float(v):.12g}"

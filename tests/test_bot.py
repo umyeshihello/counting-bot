@@ -21,11 +21,11 @@ ids = itertools.count(1000)
 
 @pytest.mark.parametrize(("text", "value"), [
     ("1", 1), (" 12 ", 12), ("1+1", 2), ("2^3-1", 7), ("2**3", 8), ("-2^2", -4), ("2^-1*4", 2), ("3!+1", 7),
-    ("sqrt(49)", 7), ("10/4", None), ("10/5", 2), ("0.1+0.2", None), ("0.1*30", 3), ("7//2", 3), ("7%4", 3),
+    ("sqrt(49)", 7), ("10/4", 3), ("10/5", 2), ("0.1+0.2", 0), ("0.1*30", 3), ("7//2", 3), ("7%4", 3),
     ("0x10", 16), ("(1+2)*3", 9), ("log(1000)", 3), ("gcd(12,18)", 6), ("6\N{MULTIPLICATION SIGN}7", 42),
     ("sin(pi/2)", 1), ("2^3^2", 512),
     ("hello", None), ("", None), ("5 people", None), ("1/0", None), ("9^9^9^9", None), ("9999!", None),
-    ("(" * 150, None), ("2^0.5", None), ("(-8)^0.5", None), ("0^-1", None), ("<@123>", None), ("1 2", None),
+    ("(" * 150, None), ("2^0.5", 1), ("(-8)^0.5", None), ("0^-1", None), ("<@123>", None), ("1 2", None),
     ("__import__('os')", None), ("sqrt(-1)", None), ("\u0663", None), ("9" * 300, None), ("((9^3000)^3)", None),
     ("1^99999999", 1),
 ])
@@ -61,14 +61,15 @@ def test_bad_function_calls(text: str) -> None:
 
 
 @pytest.mark.parametrize(("text", "value"), [
-    ("e", 3), (" E ", 3), ("pi", 3), ("tau", 6), ("phi", 2), ("e+1", None), ("2*pi", None), ("-e", None), ("ee", None),
-    ("e!", None)])
-def test_constants_alone_are_rounded(text: str, value: int | None) -> None:
+    ("3.42394823984", 3), ("2.5", 3), ("2.4999", 2), ("3.5", 4), ("-2.5", -3), ("10/3", 3), ("sqrt(10)", 3), ("0.4", 0),
+    ("e", 3), (" E ", 3), ("pi", 3), ("tau", 6), ("phi", 2), ("e+1", 4), ("2*pi", 6), ("ee", None), ("e!", None),
+    ("3.4.5", None)])
+def test_decimals_are_rounded(text: str, value: int | None) -> None:
     assert parse_number(text) == value
 
 
 def test_maths_can_be_disabled() -> None:
-    assert parse_number("e", False) is None
+    assert parse_number("e", False) is None and parse_number("3.42", False) == 3
     assert parse_number("5", False) == 5 and parse_number("4+1", False) is None
 
 
@@ -85,9 +86,9 @@ def test_code_parsing(text: str, want: tuple[str, str] | None) -> None:
     assert parse_code(text) == want
 
 
-@pytest.mark.parametrize(("out", "exit", "to", "want"), [("5\n", 0, False, 5), ("5.0", 0, False, 5), ("5.5", 0, False, None),
+@pytest.mark.parametrize(("out", "exit", "to", "want"), [("5\n", 0, False, 5), ("5.0", 0, False, 5), ("5.5", 0, False, 6),
     ("5", 1, False, None), ("5", 0, True, None), ("5 6", 0, False, None), ("", 0, False, None), ("9" * 4000, 0, False, None),
-    ("log10(100)\n", 0, False, 2), ("2.0000000000000004", 0, False, None), ("1\n+1", 0, False, None),
+    ("log10(100)\n", 0, False, 2), ("2.0000000000000004", 0, False, 2), ("1\n+1", 0, False, None),
     ("log10(100)", 1, False, None), ("hello", 0, False, None)])
 def test_output(out: str, exit: int, to: bool, want: int | None) -> None:
     assert output_number(Result(out, "", exit, to, False)) == want
@@ -255,10 +256,10 @@ async def test_a_burst_is_counted_in_order(bot: FakeBot, game: Game) -> None:
     assert (g["count"], g["total"], g["last_user"]) == (60, 60, 60)
 
 
-async def test_e_counts_as_three(bot: FakeBot, game: Game) -> None:
-    for uid, text in enumerate(("1", "2", "e", "4"), 1):
+async def test_decimals_count(bot: FakeBot, game: Game) -> None:
+    for uid, text in enumerate(("1", "2", "e", "4.2", "py: 0|15/3.1", "3.42394823984*2-1"), 1):
         await bot.on_message(msg(bot, uid, text))
-    assert (await game.guild(1))["count"] == 4
+    assert (await game.guild(1))["count"] == 6
 
 
 async def test_vm_failure_and_bad_output_never_ruin(bot: FakeBot, game: Game) -> None:
