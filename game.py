@@ -55,6 +55,8 @@ def parse_number(text: str, allow_maths: bool = True) -> int | None:
     text = text.strip()
     if not allow_maths and not re.fullmatch(r"[0-9]{1,200}", text):
         return None
+    if (constant := maths.CONSTS.get(text.lower())) is not None:
+        return round(constant)  # only when sent alone: e counts as 3, but e+1 is not whole
     try:
         return maths.as_int(maths.evaluate(text))
     except maths.MathError:

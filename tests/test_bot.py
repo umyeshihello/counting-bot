@@ -60,7 +60,15 @@ def test_bad_function_calls(text: str) -> None:
         maths.evaluate(text)
 
 
+@pytest.mark.parametrize(("text", "value"), [
+    ("e", 3), (" E ", 3), ("pi", 3), ("tau", 6), ("phi", 2), ("e+1", None), ("2*pi", None), ("-e", None), ("ee", None),
+    ("e!", None)])
+def test_constants_alone_are_rounded(text: str, value: int | None) -> None:
+    assert parse_number(text) == value
+
+
 def test_maths_can_be_disabled() -> None:
+    assert parse_number("e", False) is None
     assert parse_number("5", False) == 5 and parse_number("4+1", False) is None
 
 
@@ -245,6 +253,12 @@ async def test_a_burst_is_counted_in_order(bot: FakeBot, game: Game) -> None:
     await asyncio.gather(*[bot.on_message(msg(bot, n, text)) for n, text in enumerate(texts, 1)])
     g = await game.guild(1)
     assert (g["count"], g["total"], g["last_user"]) == (60, 60, 60)
+
+
+async def test_e_counts_as_three(bot: FakeBot, game: Game) -> None:
+    for uid, text in enumerate(("1", "2", "e", "4"), 1):
+        await bot.on_message(msg(bot, uid, text))
+    assert (await game.guild(1))["count"] == 4
 
 
 async def test_vm_failure_and_bad_output_never_ruin(bot: FakeBot, game: Game) -> None:

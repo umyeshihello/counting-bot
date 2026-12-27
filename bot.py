@@ -31,6 +31,7 @@ A mistake resets the count to 0.
 
 **Ways to count**
 `7` or maths: `3!+1`, `sqrt(49)`, `fib(6)-1` (functions are listed in the README)
+A constant alone is rounded: `e` or `pi` is 3, `tau` is 6, `phi` is 2
 One-liners: `py: print(3+4)`, `js: console.log(3+4)`, `$ echo $((3+4))`
 A whole message that is a \\`\\`\\`py, \\`\\`\\`js or \\`\\`\\`bash block
 Code must print just a number or maths, like `log10(100)`, and exit 0.
