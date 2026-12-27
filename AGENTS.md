@@ -28,5 +28,8 @@ VM tests need the bot stopped: `sudo systemctl stop counting-bot`.
 - In `on_message` and `count`, await nothing before taking the server's lock, or messages get counted out of order.
 - `Game` shares one connection: hold `self.lock` for every query.
 - The JIT must give exactly the interpreter's answer, or bail.
-- Correct numbers get a reaction, never a reply.
+- A message's number ends at the first space, even inside brackets: `1 + 2` is 1, `1+2` is 3, `(1 + 2)` is ignored.
+- Code output is read whole, and must be only a number or maths.
+- Counting rounds to the nearest whole number, halves away from zero. `calc` shows decimals.
+- Correct numbers get a reaction, never a reply. Errors in code are shown for 60 seconds; other uncounted code only gets a warning reaction.
 - Never print or commit `.env`.
