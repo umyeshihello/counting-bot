@@ -41,6 +41,15 @@ async def test_node_module_styles(vm: Sandbox, code: str) -> None:
     assert (r.stdout, r.stderr, r.exit) == ("1\n", "", 0)
 
 
+@pytest.mark.parametrize(("lang", "comment", "code"), [
+    ("python", "#", "print(len('\N{SNOWMAN}'))"), ("bash", "#", "x='\N{SNOWMAN}'; echo ${#x}"),
+    ("node", "//", "console.log('\N{SNOWMAN}'.length)")])
+async def test_eight_megabyte_programs(vm: Sandbox, lang: str, comment: str, code: str) -> None:
+    line = comment + "\N{SNOWMAN}" * 33 + "\n"
+    r = await vm.run(lang, line * (8_300_000 // len(line.encode())) + code)
+    assert (r.stdout, r.stderr, r.exit) == ("1\n", "", 0)
+
+
 async def test_node_is_contained(vm: Sandbox) -> None:
     r = await vm.run("node", "console.log(process.getuid(), require('os').cpus().length)")
     assert r.stdout == "1000 1\n"

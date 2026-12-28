@@ -15,6 +15,7 @@ Set `SCOREBOARD_ENABLED=false` in `.env` to remove `cs`, `lb`, `tlb` and `ulb`, 
 Logs: `journalctl -u counting-bot -f`. Data: `counting.db`.
 
 ## How code runs
+- A program can be a code block, a one-liner, or an attached `.py`, `.sh`, `.bash`, `.js`, `.mjs` or `.cjs` file under 8 MB. If a message has several, the first one runs.
 - At startup the bot boots one clean VM per slot and snapshots it. Each program gets a fresh restore, which is killed afterwards.
 - There is no non-VM fallback. If a VM fails, the message isn't counted and nothing resets.
 - When code in the counting channel fails or times out, the bot posts the error and deletes it after 60 seconds.

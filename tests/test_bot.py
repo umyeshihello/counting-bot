@@ -243,6 +243,39 @@ async def test_only_errors_in_code_are_shown_and_then_deleted(bot: FakeBot, text
     assert reactions(m) == ([] if text == "hello" else [WARNING])
 
 
+def attach(m: MagicMock, name: str, data: bytes, size: int | None = None) -> MagicMock:
+    size = len(data) if size is None else size
+    m.attachments.append(MagicMock(spec=discord.Attachment, filename=name, size=size, read=AsyncMock(return_value=data)))
+    return m
+
+
+async def test_attached_programs_count(bot: FakeBot, game: Game) -> None:
+    files = [("a.py", b"0.2|1"), ("B.SH", b"\xef\xbb\xbf0|2\r\n"), ("c.min.js", b"0|log10(1000)")]
+    # The slow first download and run must still settle first.
+    messages = [attach(msg(bot, i, "9 look"), *f) for i, f in enumerate(files, 1)] + [msg(bot, 4, "4")]
+    await asyncio.gather(*[bot.on_message(m) for m in messages])
+    assert (await game.guild(1))["count"] == 4
+
+
+@pytest.mark.parametrize(("name", "size"), [("a.txt", 5), ("py", 5), ("a.py", 8 * 1024 * 1024), ("a.node", 5)])
+async def test_other_files_are_ignored(bot: FakeBot, name: str, size: int) -> None:
+    m = attach(msg(bot, 1, ""), name, b"0|1", size)
+    await bot.on_message(m)
+    m.attachments[0].read.assert_not_awaited()
+    assert said(m) == "" and reactions(m) == []
+
+
+async def test_failed_download_never_counts(bot: FakeBot, game: Game) -> None:
+    await bot.on_message(msg(bot, 1, "1"))
+    m = attach(msg(bot, 2, ""), "a.py", b"")
+    m.attachments[0].read.side_effect = discord.HTTPException(MagicMock(status=500), "x")
+    await bot.on_message(m)
+    assert said(m) == "" and reactions(m) == [WARNING] and (await game.guild(1))["count"] == 1 and not bot.running
+    await game.set(1, code=0)
+    await bot.on_message(attach(msg(bot, 2, ""), "a.py", b"0|2"))
+    assert (await game.guild(1))["count"] == 1
+
+
 async def test_replies_to_mistakes_stay(bot: FakeBot) -> None:
     await bot.on_message(msg(bot, 1, "1"))
     m = msg(bot, 2, "py: 0|7")

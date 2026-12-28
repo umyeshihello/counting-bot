@@ -190,6 +190,7 @@ class Sandbox:
             t1 = time.monotonic()
             job = {"lang": lang, "code": code, "timeout": TIMEOUT, "now": time.time(), "seed": os.urandom(32).hex()}
             writer.write(json.dumps(job).encode() + b"\n")
+            await asyncio.wait_for(writer.drain(), START_TIMEOUT)  # the code can be several megabytes
             raw: bytes | None
             try:
                 raw = await asyncio.wait_for(reader.readline(), TIMEOUT + 1)

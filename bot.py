@@ -13,7 +13,7 @@ import discord
 from discord.ext import commands, tasks
 
 import maths
-from game import Game, Outcome, message_number, output_number, parse_code
+from game import FILES, Game, Outcome, message_number, output_number, parse_code
 from sandbox import Result, Sandbox, SandboxError
 
 log = logging.getLogger("counting")
@@ -23,6 +23,8 @@ SCOREBOARD_ENABLED = os.environ.get("SCOREBOARD_ENABLED", "true").strip().lower(
 SCOREBOARD = ("cs", "lb", "tlb", "ulb")
 NOBODY = discord.AllowedMentions.none()
 DURATION = re.compile(r"([0-9]{1,5})([smhd])")
+MAX_FILE = 8 * 1024 * 1024
+DOWNLOAD_SECS = 15
 ERROR_SECS = 60  # how long an error in someone's code stays in the channel
 UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
@@ -35,6 +37,7 @@ Decimals are rounded to the nearest whole number: `3.42`, `10/3` and `e` all cou
 Anything after a space is ignored: `1 hello` and `1 + 2` are 1, but `1+2` is 3
 One-liners: `py: print(3+4)`, `js: console.log(3+4)`, `$ echo $((3+4))`
 A whole message that is a \\`\\`\\`py, \\`\\`\\`js or \\`\\`\\`bash block
+Or attach a `.py`, `.js` or `.sh` file under 8 MB
 Code must print just a number or maths, like `log10(100)`, and exit 0.
 \N{WARNING SIGN}\ufe0f means it wasn't counted. If your code failed, its error is shown for a minute.
 Each run gets a new VM: 1 core, 500 MB, 15 s, internet.
@@ -72,6 +75,24 @@ def describe(r: Result) -> str:
     return "\n".join(parts)
 
 
+def find_program(message: discord.Message) -> tuple[str, str | discord.Attachment] | None:
+    """(language, source) if a message is or carries a program. Must not await: see count()."""
+    if job := parse_code(message.content):
+        return job
+    for a in message.attachments:
+        lang = FILES.get(os.path.splitext(a.filename.lower())[1])
+        if lang and a.size < MAX_FILE:
+            return lang, a
+    return None
+
+
+async def read_source(source: str | discord.Attachment) -> str:
+    if isinstance(source, str):
+        return source
+    data = await asyncio.wait_for(source.read(), DOWNLOAD_SECS)
+    return data.decode("utf-8-sig", "replace").replace("\r\n", "\n")  # bash can't run Windows line endings
+
+
 def prefix(_bot: commands.Bot, message: discord.Message) -> str:
     """The prefix as the user typed it, since it may be in any case."""
     start = message.content[:len(PREFIX)]
@@ -105,12 +126,12 @@ class CountingBot(commands.Bot):
     async def on_ready(self) -> None:
         log.info("ready as %s in %d servers", self.user, len(self.guilds))
 
-    async def run_code(self, uid: int, lang: str, code: str) -> Result:
+    async def run_code(self, uid: int, lang: str, source: str | discord.Attachment) -> Result:
         if uid in self.running:
             raise Busy("You already have a program running.")
         self.running.add(uid)
         try:
-            return await self.sandbox.run(lang, code)
+            return await self.sandbox.run(lang, await read_source(source))
         finally:
             self.running.discard(uid)
 
@@ -125,7 +146,7 @@ class CountingBot(commands.Bot):
               and self.game.settings(message.guild.id).channel == message.channel.id):
             await self.count(message, message.guild)
 
-    async def evaluate(self, message: discord.Message, job: tuple[str, str]) -> Result | Exception:
+    async def evaluate(self, message: discord.Message, job: tuple[str, str | discord.Attachment]) -> Result | Exception:
         await self.react(message, "\N{HOURGLASS WITH FLOWING SAND}")
         try:
             return await self.run_code(message.author.id, *job)
@@ -138,7 +159,7 @@ class CountingBot(commands.Bot):
     async def count(self, message: discord.Message, guild: discord.Guild) -> None:
         gid, uid = guild.id, message.author.id
         settings = self.game.settings(gid)
-        job = parse_code(message.content) if settings.code else None
+        job = find_program(message) if settings.code else None
         # Programs start at once, but the FIFO lock settles results in message order.
         # Nothing may be awaited before acquiring the lock, here or in on_message.
         task = asyncio.create_task(self.evaluate(message, job)) if job else None
