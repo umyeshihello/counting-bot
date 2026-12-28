@@ -55,6 +55,10 @@ class Busy(Exception):
     pass
 
 
+class TooBig(Exception):
+    pass
+
+
 def block(text: str, limit: int) -> str:
     text = text.rstrip().replace("```", "`\u200b`\u200b`")
     if len(text) > limit:
@@ -81,7 +85,7 @@ def find_program(message: discord.Message) -> tuple[str, str | discord.Attachmen
         return job
     for a in message.attachments:
         lang = FILES.get(os.path.splitext(a.filename.lower())[1])
-        if lang and a.size < MAX_FILE:
+        if lang:
             return lang, a
     return None
 
@@ -89,6 +93,8 @@ def find_program(message: discord.Message) -> tuple[str, str | discord.Attachmen
 async def read_source(source: str | discord.Attachment) -> str:
     if isinstance(source, str):
         return source
+    if source.size >= MAX_FILE:
+        raise TooBig
     data = await asyncio.wait_for(source.read(), DOWNLOAD_SECS)
     return data.decode("utf-8-sig", "replace").replace("\r\n", "\n")  # bash can't run Windows line endings
 
@@ -150,7 +156,7 @@ class CountingBot(commands.Bot):
         await self.react(message, "\N{HOURGLASS WITH FLOWING SAND}")
         try:
             return await self.run_code(message.author.id, *job)
-        except (Busy, SandboxError) as e:
+        except (Busy, TooBig, SandboxError) as e:
             return e
         except Exception as e:
             log.exception("evaluation failed")
@@ -178,7 +184,8 @@ class CountingBot(commands.Bot):
             return
         if isinstance(result, SandboxError):
             log.error("sandbox: %s", result)
-        await self.react(message, "\N{WARNING SIGN}\ufe0f")  # not counted, and the count is safe
+        # Not counted, and the count is safe.
+        await self.react(message, "\N{PEAR}" if isinstance(result, TooBig) else "\N{WARNING SIGN}\ufe0f")
 
     async def announce(self, message: discord.Message, guild: discord.Guild, o: Outcome,
                        result: Result | None, number: int | None) -> None:

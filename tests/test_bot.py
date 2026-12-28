@@ -257,12 +257,24 @@ async def test_attached_programs_count(bot: FakeBot, game: Game) -> None:
     assert (await game.guild(1))["count"] == 4
 
 
-@pytest.mark.parametrize(("name", "size"), [("a.txt", 5), ("py", 5), ("a.py", 8 * 1024 * 1024), ("a.node", 5)])
+@pytest.mark.parametrize(("name", "size"), [("a.txt", 5), ("py", 5), ("a.node", 5), ("a.txt", 9 * 1024 * 1024)])
 async def test_other_files_are_ignored(bot: FakeBot, name: str, size: int) -> None:
     m = attach(msg(bot, 1, ""), name, b"0|1", size)
     await bot.on_message(m)
     m.attachments[0].read.assert_not_awaited()
     assert said(m) == "" and reactions(m) == []
+
+
+async def test_too_big_file_gets_a_pear(bot: FakeBot, game: Game) -> None:
+    await bot.on_message(msg(bot, 1, "1"))
+    await game.set(1, numbersonly=1)
+    m = attach(msg(bot, 2, "9"), "a.py", b"0|2", 8 * 1024 * 1024)
+    await bot.on_message(m)
+    m.attachments[0].read.assert_not_awaited()
+    assert said(m) == "" and reactions(m) == ["\N{PEAR}"] and (await game.guild(1))["count"] == 1 and not bot.running
+    m = attach(msg(bot, 2, ""), "a.py", b"0|2", 8 * 1024 * 1024 - 1)
+    await bot.on_message(m)
+    assert (await game.guild(1))["count"] == 2
 
 
 async def test_failed_download_never_counts(bot: FakeBot, game: Game) -> None:
